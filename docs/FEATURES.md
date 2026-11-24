@@ -190,6 +190,7 @@
 - **启动**前会逐项预检：命令存在、系统配置存在、能解析出 Python 解释器、框架仓库目录存在、**该解释器里确实能 import 框架模块**。任一项失败，任务立刻变 `failed` 并给出可执行的错误说明（例如「TorchSeg 任务请在 Settings 里为该框架单独配一个装了 PyTorch 的环境，按 GPU 的映射通常指向 PaddlePaddle 环境」），而不是让任务深入 Python 之后抛 `ModuleNotFoundError`。
 - **停止**会杀掉整棵进程树——只杀启动器不够，`paddle.distributed.launch` 为每张卡 fork 的 worker 会活下来继续占显存。手动停止的任务状态是 `stopped`，**不是** `failed`。
 - 如果服务在任务运行期间重启过，平台就失去了进程句柄：此时「停止」仍会把记录标记为 `stopped`，但会提示你用 `nvidia-smi` 确认是否有孤儿进程需要手工清理。
+- **断点续训（Resume）**：`failed`/`stopped` 且框架支持续训（PaddleDetection / PaddleSeg / TorchDet / TorchSeg）的任务会出现 Resume 按钮，弹出对话框列出输出目录中**真正可恢复**的检查点（带优化器状态；按步数倒序），并预览将执行的命令。确认后以 `resumeFrom` 启动——训练仍使用任务当前的配置文件（对它的手工修改，例如 batch size，会生效），学习率调度与优化器状态从检查点继续。活动日志记 `resume_training`。
 - **删除**任务会连带删除其日志；另有单独的「删除文件」操作清理检查点与导出产物。
 
 ### 列表

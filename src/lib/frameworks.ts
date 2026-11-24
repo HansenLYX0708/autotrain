@@ -104,6 +104,14 @@ export interface FrameworkMeta {
   /** Ultralytics localization task; distinct data and checkpoint semantics. */
   localizationTask?: "obb" | "pose";
   /**
+   * How the train script resumes from a checkpoint. Absent = resume unsupported.
+   * `target` describes what the flag expects:
+   *   'prefix' `<save_dir>/<name>` with no extension (ppdet strips it itself)
+   *   'dir'    a checkpoint directory (`iter_N`)
+   *   'file'   the weight file itself (`<dir>/model.pt`)
+   */
+  resume?: { flag: string; target: "prefix" | "dir" | "file" };
+  /**
    * Training length unit. Segmentation and anomaly frameworks count iterations,
    * which is also what `TrainingJob.currentEpoch/totalEpochs` then hold — see
    * `tracksIterations` below.
@@ -164,6 +172,9 @@ export const FRAMEWORK_META: Record<Framework, FrameworkMeta> = {
     weightFile: ".pdparams",
     datasetFormat: "COCO",
     stepUnit: "epoch",
+    // `-r <save_dir>/<name>` (no extension — ppdet appends it). Requires the
+    // matching .pdopt beside the .pdparams or training silently restarts.
+    resume: { flag: "-r", target: "prefix" },
   },
   PaddleClas: {
     label: "PaddleClas",
@@ -198,6 +209,8 @@ export const FRAMEWORK_META: Record<Framework, FrameworkMeta> = {
     weightFile: "model.pdparams",
     datasetFormat: "PaddleSeg",
     stepUnit: "iter",
+    // `--resume_model <save_dir>/iter_N`; the script parses N from the dir name.
+    resume: { flag: "--resume_model", target: "dir" },
   },
   TorchDet: {
     label: "PyTorch Detection",
@@ -217,6 +230,7 @@ export const FRAMEWORK_META: Record<Framework, FrameworkMeta> = {
     weightFile: TORCH_WEIGHT_FILE,
     datasetFormat: "COCO",
     stepUnit: "epoch",
+    resume: { flag: "--resume_model", target: "file" },
   },
   TorchSeg: {
     label: "PyTorch Segmentation",
@@ -236,6 +250,7 @@ export const FRAMEWORK_META: Record<Framework, FrameworkMeta> = {
     weightFile: TORCH_WEIGHT_FILE,
     datasetFormat: "PaddleSeg",
     stepUnit: "iter",
+    resume: { flag: "--resume_model", target: "file" },
   },
   TorchAnomaly: {
     label: "PyTorch Anomaly Detection",
@@ -303,6 +318,14 @@ export function isAnomaly(framework: string | null | undefined): boolean {
 
 export function isLocalization(framework: string | null | undefined): boolean {
   return Boolean(frameworkMeta(framework).localizationTask);
+}
+
+/**
+ * Whether a failed/stopped job of this framework can be resumed from a
+ * checkpoint — i.e. the train script accepts a resume flag (`meta.resume`).
+ */
+export function supportsResume(framework: string | null | undefined): boolean {
+  return Boolean(frameworkMeta(framework).resume);
 }
 
 /**

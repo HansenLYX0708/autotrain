@@ -23,19 +23,25 @@ export const RUN_HEADER_RE = /^===== AutoTrain run started (\S+) =====$/;
 const NL = 0x0a; // '\n'
 
 /**
- * Absolute path of the console log for a job, resolved the same way the
- * checkpoints route resolves `saveDir`: an absolute `outputDir` wins,
- * otherwise it is relative to the framework working directory.
+ * Absolute path of a job's output/save directory: an absolute `outputDir`
+ * wins, otherwise it is resolved against the framework working directory —
+ * the same rule the checkpoints route uses for `saveDir`.
  */
-export function jobConsoleLogPath(
+export function resolveJobDir(
   outputDir: string | null | undefined,
   workDir: string | null | undefined,
 ): string | null {
   if (!outputDir) return null;
-  const dir = path.isAbsolute(outputDir)
-    ? outputDir
-    : path.join(workDir ?? "", outputDir);
-  return path.join(dir, CONSOLE_LOG_NAME);
+  return path.isAbsolute(outputDir) ? outputDir : path.join(workDir ?? "", outputDir);
+}
+
+/** Absolute path of the console log for a job (see `resolveJobDir`). */
+export function jobConsoleLogPath(
+  outputDir: string | null | undefined,
+  workDir: string | null | undefined,
+): string | null {
+  const dir = resolveJobDir(outputDir, workDir);
+  return dir ? path.join(dir, CONSOLE_LOG_NAME) : null;
 }
 
 export function runHeader(date: Date): string {

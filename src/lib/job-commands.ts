@@ -170,6 +170,37 @@ export function bestWeightsPath(framework: string | null | undefined, saveDir: s
   return joinPath(saveDir, `model_final${meta.weightFile}`);
 }
 
+/**
+ * Resume arguments for a train command, e.g. `-r "<saveDir>/9"`.
+ *
+ * `checkpointPath` is the already-resolved resume target — what the flag
+ * expects varies per framework (`meta.resume.target`): a bare prefix for
+ * PaddleDetection, an `iter_N` directory for PaddleSeg, a weight file for
+ * torchtrain. Returns `null` when the framework cannot resume.
+ */
+export function buildResumeArgs(
+  framework: string | null | undefined,
+  checkpointPath: string,
+): string | null {
+  const resume = frameworkMeta(framework).resume;
+  if (!resume) return null;
+  return `${resume.flag} ${q(checkpointPath)}`;
+}
+
+/**
+ * A stored train command extended to resume from `checkpointPath`, or `null`
+ * when the framework has no resume flag. Appending is safe for every dialect:
+ * all of them parse their resume flag as a trailing optional argument.
+ */
+export function buildResumeCommand(
+  framework: string | null | undefined,
+  command: string,
+  checkpointPath: string,
+): string | null {
+  const args = buildResumeArgs(framework, checkpointPath);
+  return args ? `${command} ${args}` : null;
+}
+
 /** Human-readable framework label, for dropdowns and status text. */
 export function frameworkLabel(framework: string | null | undefined): string {
   return frameworkMeta(framework).label;

@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import { buildTrainCommand } from '@/lib/job-commands'
-import { isAnomaly, isTorch } from '@/lib/frameworks'
+import { isAnomaly, isTorch, supportsResume, tracksIterations } from '@/lib/frameworks'
 import { copyText } from '@/lib/browser-safe'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -57,6 +57,7 @@ import {
   Filter,
   X,
   FileX,
+  History,
 } from 'lucide-react'
 import { toast } from '@/hooks/use-toast'
 
@@ -81,6 +82,20 @@ interface Model {
   projectId: string
   architecture: string
   yamlConfig: string | null
+}
+
+interface ResumeCheckpoint {
+  name: string
+  step: number | null
+  path: string
+  mtime: string
+  command: string | null
+}
+
+interface ResumeInfo {
+  supported: boolean
+  saveDir: string | null
+  checkpoints: ResumeCheckpoint[]
 }
 
 interface TrainingConfig {
@@ -168,6 +183,10 @@ export function JobsPage() {
   const [occupiedGpuIds, setOccupiedGpuIds] = useState<number[]>([])
   const [gpuUsageMap, setGpuUsageMap] = useState<Map<number, string[]>>(new Map())
   const [deletingJobFiles, setDeletingJobFiles] = useState<string | null>(null)
+  const [resumeJob, setResumeJob] = useState<TrainingJob | null>(null)
+  const [resumeInfo, setResumeInfo] = useState<ResumeInfo | null>(null)
+  const [resumeCheckpoint, setResumeCheckpoint] = useState('')
+  const [resumeLoading, setResumeLoading] = useState(false)
 
   // Fetch GPU usage info from running jobs
   const fetchGpuUsage = async () => {
@@ -562,7 +581,39 @@ export function JobsPage() {
     }
   }
 
-  const handleUpdateJobStatus = async (jobId: string, status: string) => {
+  const openResumeDialog = async (job: TrainingJob) => {
+    setResumeJob(job)
+    setResumeInfo(null)
+    setResumeCheckpoint('')
+    setResumeLoading(true)
+    try {
+      const response = await fetch(`/api/training-jobs/${job.id}/resume`)
+      if (!response.ok) {
+        const error = await response.json()
+        throw new Error(error.error || 'Failed to list checkpoints')
+      }
+      const data = (await response.json()) as ResumeInfo
+      setResumeInfo(data)
+      setResumeCheckpoint(data.checkpoints[0]?.name || '')
+    } catch (error) {
+      toast({
+        title: 'Error loading checkpoints',
+        description: error instanceof Error ? error.message : 'Unknown error',
+        variant: 'destructive',
+      })
+      setResumeJob(null)
+    } finally {
+      setResumeLoading(false)
+    }
+  }
+
+  const handleResume = async () => {
+    if (!resumeJob || !resumeCheckpoint) return
+    setResumeJob(null)
+    await handleUpdateJobStatus(resumeJob.id, 'running', { resumeFrom: resumeCheckpoint })
+  }
+
+  const handleUpdateJobStatus = async (jobId: string, status: string, extra?: Record<string, unknown>) => {
     try {
       // If starting training, check GPU status first
       if (status === 'running') {
@@ -613,7 +664,7 @@ export function JobsPage() {
       const response = await fetch(`/api/training-jobs/${jobId}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({ status, ...extra }),
       })
       if (response.ok) {
         const result = await response.json()
@@ -1190,6 +1241,17 @@ export function JobsPage() {
                             <RotateCcw className="w-4 h-4" />
                           </Button>
                         )}
+                        {(job.status === 'stopped' || job.status === 'failed') &&
+                          supportsResume(job.project?.framework) && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            title="Resume from checkpoint"
+                            onClick={() => openResumeDialog(job)}
+                          >
+                            <History className="w-4 h-4" />
+                          </Button>
+                        )}
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
                             <Button variant="ghost" size="icon">
@@ -1335,6 +1397,69 @@ export function JobsPage() {
           )}
         </CardContent>
       </Card>
+
+      {/* Resume-from-checkpoint dialog */}
+      <Dialog open={resumeJob !== null} onOpenChange={(open) => { if (!open) setResumeJob(null) }}>
+        <DialogContent className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>Resume from checkpoint</DialogTitle>
+            <DialogDescription>
+              Restart job "{resumeJob?.name}" from a checkpoint in its output directory.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-2">
+            {resumeLoading ? (
+              <div className="flex items-center justify-center py-6">
+                <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
+              </div>
+            ) : resumeInfo && resumeInfo.checkpoints.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                No resumable checkpoint found in {resumeInfo.saveDir || 'the job output directory'}.
+              </p>
+            ) : resumeInfo ? (
+              <>
+                <div className="space-y-2">
+                  <Label>Checkpoint</Label>
+                  <Select value={resumeCheckpoint} onValueChange={setResumeCheckpoint}>
+                    <SelectTrigger className="w-full">
+                      <SelectValue placeholder="Select checkpoint" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {resumeInfo.checkpoints.map((cp) => (
+                        <SelectItem key={cp.name} value={cp.name}>
+                          {cp.step !== null
+                            ? `${cp.name}  (${tracksIterations(resumeJob?.project?.framework) ? 'iter' : 'epoch'} ${cp.step} · ${new Date(cp.mtime).toLocaleString()})`
+                            : `${cp.name}  · ${new Date(cp.mtime).toLocaleString()}`}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                {resumeInfo.checkpoints.find(cp => cp.name === resumeCheckpoint)?.command && (
+                  <pre className="p-3 rounded-lg bg-muted/50 text-xs overflow-auto max-h-[150px] font-mono whitespace-pre-wrap break-all">
+                    {resumeInfo.checkpoints.find(cp => cp.name === resumeCheckpoint)?.command}
+                  </pre>
+                )}
+                <p className="text-xs text-muted-foreground">
+                  Training restarts with the job's current config file, so edits to it
+                  (e.g. batch size) take effect. Learning-rate schedule and optimizer
+                  state continue from the checkpoint.
+                </p>
+              </>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setResumeJob(null)}>Cancel</Button>
+            <Button
+              onClick={handleResume}
+              disabled={resumeLoading || !resumeCheckpoint}
+            >
+              <History className="w-4 h-4 mr-2" />
+              Resume
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

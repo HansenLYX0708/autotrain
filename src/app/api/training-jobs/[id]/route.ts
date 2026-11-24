@@ -4,7 +4,9 @@ import { spawn } from "child_process";
 import { exec } from "child_process";
 import { logActivity } from "@/lib/activity-log";
 import { getCurrentUser, notFoundOrDenied, requireOwnedScope } from "@/lib/auth";
-import { frameworkMeta, getWorkDir, isTorch, resolvePythonPath, tracksIterations } from "@/lib/frameworks";
+import { frameworkMeta, getWorkDir, isTorch, resolvePythonPath, supportsResume, tracksIterations } from "@/lib/frameworks";
+import { buildResumeCommand } from "@/lib/job-commands";
+import { listResumeCheckpoints, resolveJobSaveDir, type ResumeCheckpoint } from "@/lib/job-resume";
 import * as path from "path";
 import { createWriteStream, existsSync, mkdirSync, type WriteStream } from "fs";
 import { jobConsoleLogPath, runFooter, runHeader } from "@/lib/job-console";
@@ -293,6 +295,21 @@ export async function PUT(
       updateData.status = body.status;
     }
 
+    // `resumeFrom` is a checkpoint *name* (never a path — the command runs with
+    // `shell: true`). It is only meaningful when starting a failed/stopped job.
+    if (body.resumeFrom !== undefined) {
+      if (
+        typeof body.resumeFrom !== "string" ||
+        body.status !== "running" ||
+        (existingJob.status !== "failed" && existingJob.status !== "stopped")
+      ) {
+        return NextResponse.json(
+          { error: "resumeFrom is only valid when starting a failed or stopped job" },
+          { status: 400 }
+        );
+      }
+    }
+
     // Error message
     if (body.errorMessage !== undefined) updateData.errorMessage = body.errorMessage;
 
@@ -325,22 +342,64 @@ export async function PUT(
       updateData.errorMessage = null;
       updateData.completedAt = null;
       stoppingJobs.delete(id);
-      
-      // Log activity
-      const user = await getCurrentUser(request);
-      if (user) {
-        await logActivity(user.userId, {
-          action: 'start_training',
-          entityType: 'job',
-          entityId: existingJob.id,
-          entityName: existingJob.name,
-        });
-      }
-      
+
       // Get system config for paths
       const systemConfig = await db.systemConfig.findFirst();
 
       const jobFramework = existingJob.project?.framework || "PaddleDetection";
+
+      // Resolve the requested resume checkpoint up front so a bad name fails
+      // with 400 before anything is spawned or logged. The extended command is
+      // used for this run only — it is deliberately NOT persisted into
+      // `job.command`, so a later fresh restart still trains from scratch.
+      let resumeCheckpoint: ResumeCheckpoint | null = null;
+      let resumeCommand: string | null = null;
+      if (typeof body.resumeFrom === "string") {
+        if (!supportsResume(jobFramework)) {
+          return NextResponse.json(
+            { error: `${jobFramework} does not support resuming from a checkpoint` },
+            { status: 400 }
+          );
+        }
+        if (!existingJob.command) {
+          return NextResponse.json(
+            { error: "No training command configured for this job" },
+            { status: 400 }
+          );
+        }
+        const resumeWorkDir = getWorkDir(jobFramework, systemConfig);
+        const saveDir = resolveJobSaveDir(existingJob.outputDir, resumeWorkDir);
+        resumeCheckpoint =
+          (saveDir &&
+            listResumeCheckpoints(jobFramework, saveDir).find(
+              (cp) => cp.name === body.resumeFrom
+            )) ||
+          null;
+        resumeCommand =
+          resumeCheckpoint &&
+          buildResumeCommand(jobFramework, existingJob.command, resumeCheckpoint.path);
+        if (!resumeCheckpoint || !resumeCommand) {
+          return NextResponse.json(
+            { error: `Checkpoint "${body.resumeFrom}" not found or not resumable` },
+            { status: 400 }
+          );
+        }
+      }
+
+      // Log activity
+      const user = await getCurrentUser(request);
+      if (user) {
+        await logActivity(user.userId, {
+          action: resumeCheckpoint ? 'resume_training' : 'start_training',
+          entityType: 'job',
+          entityId: existingJob.id,
+          entityName: existingJob.name,
+          details: resumeCheckpoint
+            ? { checkpoint: resumeCheckpoint.name, checkpointPath: resumeCheckpoint.path }
+            : undefined,
+        });
+      }
+
       const gpuIdsStr = (trainingParams.gpuIds as string) || '0';
       const gpuIds = gpuIdsStr.split(',').map(id => parseInt(id.trim(), 10)).filter(id => !isNaN(id));
       const primaryGpuId = gpuIds[0] || 0;
@@ -419,7 +478,7 @@ export async function PUT(
             try {
               startTrainingProcess(
                 id,
-                existingJob.command,
+                resumeCommand ?? existingJob.command,
                 workDir,
                 pythonPath,
                 gpuIdsStr,
@@ -427,6 +486,9 @@ export async function PUT(
                 systemConfig.condaPath || null,
                 framework,
                 jobConsoleLogPath(existingJob.outputDir, workDir),
+                resumeCheckpoint
+                  ? `[AutoTrain] Resuming from checkpoint ${resumeCheckpoint.name}: ${resumeCheckpoint.path}\n`
+                  : null,
               );
               console.log(`[Job ${id}] Training process started successfully`);
             } catch (error) {
@@ -636,6 +698,9 @@ function startTrainingProcess(
   condaPath: string | null = null,
   framework: string = 'PaddleDetection',
   consoleLogPath: string | null = null,
+  // Extra banner line written to the console log right after the run header
+  // (e.g. which checkpoint a resumed run started from).
+  extraConsoleLine: string | null = null,
 ) {
   console.log(`\n========== TRAINING PROCESS START ==========`);
   console.log(`[Job ${jobId}] GPU(s): ${gpuIds}`);
@@ -792,6 +857,7 @@ function startTrainingProcess(
         consoleStream = null;
       });
       consoleStream.write(runHeader(new Date()));
+      if (extraConsoleLine) consoleStream.write(extraConsoleLine);
     } catch (streamErr) {
       console.error(`[Job ${jobId}] could not open console log:`, streamErr);
       consoleStream = null;

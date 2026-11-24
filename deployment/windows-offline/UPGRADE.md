@@ -7,6 +7,22 @@ framework environments and model weights are reused from the existing installati
 
 ## Changes included
 
+New since the 2026-11-19 update package:
+
+- **Resume training** (Jobs page): a `failed` / `stopped` job of a framework
+  that supports it (PaddleDetection / PaddleSeg / TorchDet / TorchSeg) shows a
+  **Resume** button. The dialog lists only checkpoints that can really be
+  resumed (with optimizer state, newest first) and previews the command. The
+  job's stored command is not changed, so a later normal restart still trains
+  from scratch.
+- Monitoring: the Console Output card no longer loads the console log by
+  default; turn on **Load console** to read it. File size and the AMP overflow
+  warning are still shown while it is off.
+- Merge datasets dialog: filter by project, 10 per page, selected datasets stay
+  pinned above the list; the merged dataset root is stored as an absolute path.
+
+Also included (from earlier update packages, already applied if you installed them):
+
 - Dashboard environment check now probes the `ultralytics` and `anomalib`
   Python modules, so TorchOBB / TorchPose (and any future framework module)
   report correctly instead of always showing a failed import.

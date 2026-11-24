@@ -11,7 +11,7 @@ re-explain the system. For that, see `docs/`:
 | [docs/README.md](docs/README.md) | Documentation index, per audience |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Framework abstraction, three-config merge, command generation, job lifecycle, log parsing, auth, paths/quota, known limits |
 | [docs/DATA_MODEL.md](docs/DATA_MODEL.md) | Prisma schema field by field, relations, delete semantics, unit conventions |
-| [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | All 53 REST routes: method, auth, params, behaviour |
+| [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | All 54 REST routes: method, auth, params, behaviour |
 | [docs/FEATURES.md](docs/FEATURES.md) | What each UI module does, and a troubleshooting table |
 
 When you change behaviour, update the matching doc in the same change.
@@ -414,6 +414,23 @@ doesn't exist anymore, because their weights actually live at
 `{userDatabasePath}/{project.user.username}/jobs/{job.name}` (tried as a
 fallback by `jobOutputDirs`). Checkpoints are flat `.pdparams` — use
 `paddleDetectionWeights` from `src/lib/paddledet-weights.ts`.
+
+### Resuming jobs
+
+`PUT /api/training-jobs/[id]` accepts `resumeFrom` — a checkpoint **name**
+(`"9"`, `"best_model"`, `"iter_2000"`), never a client-supplied path; the
+command runs with `shell: true`, so the name is resolved server-side via
+`listResumeCheckpoints` (`src/lib/job-resume.ts`) and anything else 400s. The
+extended command is passed to `startTrainingProcess` for that run only — it is
+**not** persisted into `job.command`, so a later fresh restart still trains
+from scratch. Whether a framework can resume is `meta.resume` /
+`supportsResume`; the inventory is stricter than "weights exist": a `.pdparams`
+without its `.pdopt` sibling makes ppdet silently restart at epoch 0, so it is
+filtered out. Two resume footguns worth knowing: for PaddleDetection, ppdet's
+best-metric tracker starts from 0 after `-r`, so the first eval after resume
+overwrites `best_model` even if it is worse; and editing the job YAML before
+resuming (e.g. `batch_size`) changes steps/epoch while the restored LR
+scheduler keeps its old step count.
 
 ### Deployed over plain http: no secure-context-only APIs
 

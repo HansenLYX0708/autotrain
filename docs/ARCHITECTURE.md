@@ -232,6 +232,8 @@ python -m paddle.distributed.launch --gpus 0 tools/train.py -c "<cfg>" [--amp] [
 
 `bestWeightsPath` 按 `checkpointLayout` 给出「最佳权重」路径：`nested` → `<save_dir>/best_model/<weightFile>`；`flat` → `<save_dir>/model_final<ext>`。
 
+断点续训同样声明在 `FRAMEWORK_META`：`meta.resume = { flag, target }`（`target` 为 `prefix` / `dir` / `file`，表示 flag 期望的对象形态）。`buildResumeArgs` / `buildResumeCommand` 把续训参数追加到已存训练命令之后——各 CLI 方言都把续训 flag 解析为尾部可选参数，所以追加是安全的。服务端 `src/lib/job-resume.ts` 的 `listResumeCheckpoints` 负责按框架布局盘点「真正可恢复」的检查点（必须带优化器状态），UI 通过 `GET /api/training-jobs/[id]/resume` 预览、`PUT /api/training-jobs/[id]` 的 `resumeFrom` 触发。
+
 ---
 
 ## 6. 训练任务生命周期

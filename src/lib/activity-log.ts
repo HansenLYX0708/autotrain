@@ -17,6 +17,7 @@ export type ActivityAction =
   | 'start_training'
   | 'stop_training'
   | 'restart_training'
+  | 'resume_training'
   | 'delete_job'
   | 'create_validation'
   | 'start_validation'
@@ -70,6 +71,7 @@ export function getActivityDisplayName(action: ActivityAction): string {
     start_training: 'Started Training',
     stop_training: 'Stopped Training',
     restart_training: 'Restarted Training',
+    resume_training: 'Resumed Training',
     delete_job: 'Deleted Job',
     create_validation: 'Created Validation',
     start_validation: 'Started Validation',

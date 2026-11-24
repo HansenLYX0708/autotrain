@@ -1,6 +1,6 @@
 # REST 接口参考
 
-共 53 个路由文件，全部位于 `src/app/api/**/route.ts`，均运行在 Node runtime（会访问文件系统与子进程）。
+共 54 个路由文件，全部位于 `src/app/api/**/route.ts`，均运行在 Node runtime（会访问文件系统与子进程）。
 
 ## 通用约定
 
@@ -315,12 +315,13 @@ body：`projectId`, `datasetId`, `modelId`, `configId`（可选）, `name`, `gpu
 
 **归属**。**这是启动/停止训练的入口。**
 
-可更新字段：`name`, `status`, `errorMessage`, `currentEpoch`, `totalEpochs`, `currentLoss`, `currentLr`, `outputDir`, `weightsPath`, `vdlLogDir`, `startedAt`, `completedAt`。
+可更新字段：`name`, `status`, `errorMessage`, `currentEpoch`, `totalEpochs`, `currentLoss`, `currentLr`, `outputDir`, `weightsPath`, `vdlLogDir`, `startedAt`, `completedAt`，以及行为参数 `resumeFrom`（见下）。
 
 > **`command` 被刻意拒绝**：它会被 `spawn(..., { shell: true })` 执行，接受调用方传值等于任意命令执行。
 
 - `status: "running"`（且当前不是 running）→ 清空上次失败信息、记录活动日志，然后依次校验 command / SystemConfig / Python 解释器 / 框架目录 / **框架模块预检**，全部通过才 `spawn` 子进程。任一步失败直接把任务写成 `failed` 并附可执行的错误提示。
 - `status: "stopped"`（且当前是 running）→ 先记入 `stoppingJobs` 再整树杀进程（Windows `taskkill /T /F`；POSIX 对进程组 SIGTERM → 5s 后 SIGKILL）。若本实例没有进程句柄（服务重启过），仍标记 `stopped`，但在 `errorMessage` 中提示用 `nvidia-smi` 检查孤儿进程。
+- `resumeFrom`（可选，检查点**名称**而非路径）：仅在 `status: "running"` 且当前状态为 `failed`/`stopped` 时有效，否则 400。服务端用 `listResumeCheckpoints` 按名称查找（找不到或框架不支持均 400），把 `buildResumeCommand` 生成的命令传给本次启动——**不写回 `job.command`**，后续正常重启仍从头训练。活动日志记 `resume_training`，控制台日志写入一行 `[AutoTrain] Resuming from checkpoint …`。
 
 `status` 只接受 `pending` / `running` / `completed` / `failed` / `stopped`。
 
@@ -348,6 +349,10 @@ GET 的 `kind=eval` 参数只返回带检测、分割或异常检测验证指标
 - 默认：文件尾部 `maxBytes`。
 
 区间响应为 `{ available: true, path, size, start, end, text, hasMore, amp }`，永远按行边界裁剪，`end` 是**字节**偏移（多字节字符不会错位）。`amp` 是最近一次运行的 AMP loss-scale 溢出汇总（`{count, initialScale, currentScale, minScale, lastLine}`，增量扫描缓存）。非法数字参数返回 400。
+
+### `GET /api/training-jobs/[id]/resume`
+
+**归属**。该任务可断点续训的检查点清单（`src/lib/job-resume.ts`——只列带优化器状态、真正可恢复的检查点）。框架不支持续训时返回 `{ supported: false, saveDir: null, checkpoints: [], command: null }`；否则 `{ supported: true, saveDir, checkpoints, command }`，每个 checkpoint 含 `name` / `step` / `path` / `mtime` / `command`（对 `PUT …/resumeFrom` 将执行命令的预览，按最新在前排序），顶层 `command` 为第一个检查点的预览。
 
 ### `POST /api/training-jobs/[id]/logs`
 
