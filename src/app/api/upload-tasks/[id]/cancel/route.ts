@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { rm } from "fs/promises";
 import { requireAuth } from "@/lib/auth";
 import { db } from "@/lib/db";
-import { serializeTask, uploadTempDir } from "@/lib/upload-tasks";
+import { serializeTask, taskScope, uploadTempDir } from "@/lib/upload-tasks";
 import { cancelServerImport } from "@/lib/upload-server-runner";
 
 export const runtime = "nodejs";
@@ -14,10 +14,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   try {
     const auth = await requireAuth(request);
     if (auth instanceof NextResponse) return auth;
-    const { userId } = auth;
     const { id } = await params;
 
-    const task = await db.uploadTask.findFirst({ where: { id, userId } });
+    const task = await db.uploadTask.findFirst({ where: { id, ...taskScope(auth) } });
     if (!task) return NextResponse.json({ error: "Upload task not found" }, { status: 404 });
     if (!ACTIVE_STATUSES.includes(task.status)) {
       return NextResponse.json({ success: true, data: serializeTask(task) });
@@ -34,7 +33,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       await db.uploadTask.update({ where: { id }, data: { status: "cancelled" } });
       const systemConfig = await db.systemConfig.findFirst();
       const userDatabasePath = (systemConfig as any)?.userDatabasePath;
-      const username = (await db.user.findUnique({ where: { id: userId }, select: { username: true } }))?.username;
+      // The temp dir belongs to the task OWNER, which may differ from the
+      // caller when an admin cancels another user's upload.
+      const username = (await db.user.findUnique({ where: { id: task.userId }, select: { username: true } }))?.username;
       if (userDatabasePath && username) {
         await rm(uploadTempDir(userDatabasePath, username, id), { recursive: true, force: true }).catch(() => {});
       }

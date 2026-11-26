@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth";
 import { db } from "@/lib/db";
-import { serializeTask } from "@/lib/upload-tasks";
+import { serializeTask, taskScope } from "@/lib/upload-tasks";
 import { markInterruptedServerTasks } from "@/lib/upload-server-runner";
 
 export const runtime = "nodejs";
@@ -13,12 +13,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   try {
     const auth = await requireAuth(request);
     if (auth instanceof NextResponse) return auth;
-    const { userId } = auth;
     const { id } = await params;
 
     await markInterruptedServerTasks([id]);
 
-    const task = await db.uploadTask.findFirst({ where: { id, userId } });
+    const task = await db.uploadTask.findFirst({ where: { id, ...taskScope(auth) } });
     if (!task) return NextResponse.json({ error: "Upload task not found" }, { status: 404 });
     return NextResponse.json({ success: true, data: serializeTask(task) });
   } catch (error) {
@@ -32,10 +31,9 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
   try {
     const auth = await requireAuth(request);
     if (auth instanceof NextResponse) return auth;
-    const { userId } = auth;
     const { id } = await params;
 
-    const task = await db.uploadTask.findFirst({ where: { id, userId } });
+    const task = await db.uploadTask.findFirst({ where: { id, ...taskScope(auth) } });
     if (!task) return NextResponse.json({ error: "Upload task not found" }, { status: 404 });
     if (ACTIVE_STATUSES.includes(task.status)) {
       return NextResponse.json({ error: `Task is ${task.status}; cancel it first` }, { status: 409 });

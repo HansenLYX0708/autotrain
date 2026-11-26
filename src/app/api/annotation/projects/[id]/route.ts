@@ -3,14 +3,20 @@ import { z } from 'zod'
 import { requireAdmin } from '@/lib/auth'
 import { isInside } from '@/lib/safe-path'
 import {
-  deleteAnnotationSet, projectPath, projectsDir, renameAnnotationSet, setAnnotationSetStatus, validId,
+  deleteAnnotationSet, projectPath, projectsDir, renameAnnotationSet,
+  setAnnotationSetImageFolder, setAnnotationSetStatus, validId,
 } from '@/lib/annotation-store'
 
 const patchSchema = z.object({
   // Same bounds as the shared projectSchema name field.
   name: z.string().trim().min(1).max(100).optional(),
   status: z.enum(['active', 'archived']).optional(),
-}).refine(v => v.name !== undefined || v.status !== undefined, 'Nothing to update')
+  // Relative forward-slash path under the owner's annotation/ upload dir.
+  imageFolder: z.string().min(1).max(500).refine(
+    v => !/[\\:\x00-\x1f]/.test(v) && !v.startsWith('/') && v.split('/').every(s => s && s !== '.' && s !== '..'),
+    'imageFolder must be a relative path with forward slashes',
+  ).optional(),
+}).refine(v => v.name !== undefined || v.status !== undefined || v.imageFolder !== undefined, 'Nothing to update')
 
 /** Confine every operation to the caller's own annotation storage. */
 function resolveFile(dir: string, id: string) {
@@ -43,9 +49,12 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   if (!parsed.success) return NextResponse.json({ success: false, error: parsed.error.issues[0]?.message }, { status: 400 })
   try {
     if (parsed.data.name !== undefined) await renameAnnotationSet(access.dir, id, parsed.data.name)
-    const meta = parsed.data.status !== undefined
+    let meta = parsed.data.status !== undefined
       ? await setAnnotationSetStatus(access.dir, id, parsed.data.status)
       : undefined
+    if (parsed.data.imageFolder !== undefined) {
+      meta = await setAnnotationSetImageFolder(access.dir, id, parsed.data.imageFolder)
+    }
     return NextResponse.json({ success: true, data: { id, name: parsed.data.name, ...(meta ?? {}) } })
   } catch (error) {
     const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'

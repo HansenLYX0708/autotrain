@@ -86,7 +86,7 @@
 - **From server folder**：让服务器在后台任务中把服务器本地目录复制进数据集存储（`UploadTask source='server'`），关掉浏览器也不受影响。
 - 数据集名称只允许字母、数字、下划线、连字符。
 - 同名已存在时弹 **Confirm Overwrite** 确认框。
-- **Upload Tasks**（侧边栏，活动数徽标）：合并展示进行中（速度/ETA）与历史任务，支持取消、断点续传（重新选文件夹）、删除记录；完成后提示去 Datasets 页 **Import Dataset**。
+- **Upload Tasks**（侧边栏，活动数徽标）：合并展示进行中（速度/ETA）与历史任务，支持取消、断点续传（重新选文件夹）、删除记录；完成后提示去 Datasets 页 **Import Dataset**（`annotation` 格式的任务提示改为「Images are linked to the annotation set」）。服务端分页（每页 20），行删除与「Clear finished」批量清理需确认且只删记录不删文件；**admin** 可查看/操作所有用户的任务，并按用户过滤（表格多出 User 列）。
 - **Manage Uploaded**：列出磁盘上真实存在的数据集目录（包括没有数据库记录的遗留目录），可直接删除。
 
 ### 3.3 格式转换
@@ -282,7 +282,9 @@
 - 关键点按名称与实例关联，区分可见、遮挡但位置确定、无法确定；支持单点拖动。
 - 可配置类别/关键点模板，50 步撤销/重做，按采集批次设置 train/val/test，确认已完成标注或负样本。
 - 导入标准两点 Labelme 矩形和旋转矩形，保留关键点关联；任意透视四边形不会被错误转换为 OBB。
-- **保存项目**通过管理员专用 `/api/annotation/projects` 原子保存元数据；**打开已保存项目**恢复后重新关联本地原图。项目 JSON 可下载备份，单图可导出 Labelme。原图不上传。
+- **保存项目**通过管理员专用 `/api/annotation/projects` 原子保存元数据；**打开已保存项目**恢复后重新关联本地原图。项目 JSON 可下载备份，单图可导出 Labelme。
+- **Upload images to server**：把本地关联的图片经分片上传管线推到 `{userDatabasePath}/{username}/annotation/<目录>`（合并写入，不删旧文件），目录记录进集合 meta（`imageFolder`）；之后打开该集合会直接从 `/api/annotation/projects/[id]/images` 加载服务器图片，导入定位标注时 `imagesRoot` 自动预填。
+- **越界 OBB**：标注时允许旋转框部分超出图片（中心须留在图内，可见关键点须在图内）；数据校验仅在框**完全**在外（裁剪面积 < 1 px²）时报错。导出训练数据时按 Sutherland–Hodgman 裁剪到图内：OBB 取裁剪多边形的最小面积外接矩形（全在图内时标签行逐字节不变），Pose 框取裁剪后的轴对齐包围盒。
 - **检查 OBB/Pose 数据**提示漏标、越界、类别覆盖和组级泄漏；配套 CLI 生成训练目录，并提供独立的训练/验证/推理/导出入口。
 
 完整标注规范、详细计划与运行命令见 [LOCALIZATION_WORKFLOW.md](LOCALIZATION_WORKFLOW.md)。

@@ -31,6 +31,62 @@ def in_image(x, y, image):
     return -1e-6 <= x <= image["width"] + 1e-6 and -1e-6 <= y <= image["height"] + 1e-6
 
 
+def polygon_area(polygon):
+    area = 0.0
+    for i, (ax, ay) in enumerate(polygon):
+        bx, by = polygon[(i + 1) % len(polygon)]
+        area += ax * by - bx * ay
+    return abs(area) / 2
+
+
+def clip_polygon(polygon, width, height):
+    """Sutherland-Hodgman clip of a convex polygon against [0,w]x[0,h]."""
+    def clip(poly, inside, intersect):
+        if not poly:
+            return poly
+        out = []
+        for i, current in enumerate(poly):
+            previous = poly[i - 1]
+            if inside(current):
+                if not inside(previous):
+                    out.append(intersect(previous, current))
+                out.append(current)
+            elif inside(previous):
+                out.append(intersect(previous, current))
+        return out
+
+    eps = 1e-12
+    polygon = clip(polygon, lambda p: p[0] >= 0,
+                   lambda a, b: (0.0, a[1] + (b[1] - a[1]) * (0.0 - a[0]) / (b[0] - a[0] or eps)))
+    polygon = clip(polygon, lambda p: p[0] <= width,
+                   lambda a, b: (width, a[1] + (b[1] - a[1]) * (width - a[0]) / (b[0] - a[0] or eps)))
+    polygon = clip(polygon, lambda p: p[1] >= 0,
+                   lambda a, b: (a[0] + (b[0] - a[0]) * (0.0 - a[1]) / (b[1] - a[1] or eps), 0.0))
+    polygon = clip(polygon, lambda p: p[1] <= height,
+                   lambda a, b: (a[0] + (b[0] - a[0]) * (height - a[1]) / (b[1] - a[1] or eps), height))
+    return polygon
+
+
+def min_area_rect(polygon):
+    """Minimum-area enclosing rectangle of a convex polygon (rotating calipers,
+    pure Python). Returns its 4 corners in cyclic order."""
+    best = None
+    for i, (ax, ay) in enumerate(polygon):
+        bx, by = polygon[(i + 1) % len(polygon)]
+        angle = math.atan2(by - ay, bx - ax)
+        c, s = math.cos(-angle), math.sin(-angle)
+        rotated = [(x * c - y * s, x * s + y * c) for x, y in polygon]
+        xs, ys = [p[0] for p in rotated], [p[1] for p in rotated]
+        x1, x2, y1, y2 = min(xs), max(xs), min(ys), max(ys)
+        area = (x2 - x1) * (y2 - y1)
+        if best is None or area < best[0]:
+            best = (area, x1, x2, y1, y2, angle)
+    _, x1, x2, y1, y2, angle = best
+    c, s = math.cos(angle), math.sin(angle)
+    return [(x * c - y * s, x * s + y * c) for x, y in
+            [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]]
+
+
 def read_project(filename):
     with Path(filename).open(encoding="utf-8-sig") as stream:
         return json.load(stream)
@@ -95,8 +151,8 @@ def validate(project, pose=True):
                 raise ValueError(prefix + ": invalid rectangle geometry")
             if obj.get("kind") not in ("obb", "rectangle") or (obj["kind"] == "rectangle" and obj["angle"] != 0):
                 errors.append(prefix + ": invalid rectangle kind/angle")
-            if not all(in_image(x, y, image) for x, y in corners(obj)):
-                errors.append(prefix + ": box lies outside image")
+            if polygon_area(clip_polygon(corners(obj), image["width"], image["height"])) < 1:
+                errors.append(prefix + ": box lies entirely outside the image")
             keypoints = obj.get("keypoints")
             if not isinstance(keypoints, dict):
                 raise ValueError(prefix + ": keypoints must be an object")
@@ -131,8 +187,14 @@ def label_line(obj, image, labels, keypoint_names, task):
     # Clamp only floating-point epsilon after the full geometric validation.
     norm = lambda v, size: min(1.0, max(0.0, v / size))
     if task == "obb":
+        if not all(in_image(x, y, image) for x, y in polygon):
+            # Partly outside the image: clip, then emit the minimum-area
+            # enclosing rectangle of what remains. Boxes fully inside keep
+            # their original corner order byte-for-byte.
+            polygon = min_area_rect(clip_polygon(polygon, w, h))
         values = [v for x, y in polygon for v in (norm(x, w), norm(y, h))]
     else:
+        polygon = clip_polygon(polygon, w, h) if not all(in_image(x, y, image) for x, y in polygon) else polygon
         xs, ys = [p[0] for p in polygon], [p[1] for p in polygon]
         x1, x2, y1, y2 = min(xs), max(xs), min(ys), max(ys)
         values = [norm((x1 + x2) / 2, w), norm((y1 + y2) / 2, h), norm(x2 - x1, w), norm(y2 - y1, h)]

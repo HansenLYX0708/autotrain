@@ -6,6 +6,14 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import {
+  Pagination,
+  PaginationContent,
+  PaginationItem,
+  PaginationLink,
+  PaginationNext,
+  PaginationPrevious,
+} from '@/components/ui/pagination'
+import {
   Table,
   TableBody,
   TableCell,
@@ -13,6 +21,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { useAuth } from '@/contexts/auth-context'
 import { useUploadManager } from '@/contexts/upload-manager'
 
 interface ServerTask {
@@ -29,9 +38,11 @@ interface ServerTask {
   createdAt: string
   updatedAt: string
   completedAt: string | null
+  username?: string | null
 }
 
 const ACTIVE = new Set(['pending', 'uploading', 'finalizing'])
+const PAGE_SIZE = 20
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1 << 30) return `${(bytes / (1 << 30)).toFixed(2)} GB`
@@ -57,29 +68,49 @@ function statusBadge(status: string) {
 }
 
 export function UploadTasksPage() {
+  const { user } = useAuth()
+  const isAdmin = user?.role === 'admin'
   const { tasks: liveTasks, resume, cancel, dismiss } = useUploadManager()
   const [serverTasks, setServerTasks] = useState<ServerTask[]>([])
+  const [total, setTotal] = useState(0)
+  const [page, setPage] = useState(1)
+  const [userFilter, setUserFilter] = useState('')
+  const [users, setUsers] = useState<{ id: string; username: string }[]>([])
   const [loading, setLoading] = useState(true)
   const resumeInputRef = useRef<HTMLInputElement>(null)
   const resumeTargetRef = useRef<string | null>(null)
-  const serverTasksRef = useRef<ServerTask[]>([])
-  serverTasksRef.current = serverTasks
 
   const anyActive =
     liveTasks.some(t => t.status === 'uploading' || t.status === 'finalizing') ||
     serverTasks.some(t => ACTIVE.has(t.status))
 
+  useEffect(() => {
+    if (!isAdmin) return
+    fetch('/api/users')
+      .then(res => res.json())
+      .then(data => { if (data.success) setUsers(data.data) })
+      .catch(() => {})
+  }, [isAdmin])
+
   const refresh = useCallback(async () => {
     try {
-      const res = await fetch('/api/upload-tasks')
+      const params = new URLSearchParams({ page: String(page), pageSize: String(PAGE_SIZE) })
+      if (isAdmin && userFilter) params.set('userId', userFilter)
+      const res = await fetch(`/api/upload-tasks?${params}`)
       const data = await res.json()
-      if (data.success) setServerTasks(data.data)
+      if (data.success) {
+        setServerTasks(data.data)
+        setTotal(data.total ?? 0)
+        // If the current page no longer exists (deletes/shrinking results), step back.
+        const lastPage = Math.max(1, Math.ceil((data.total ?? 0) / (data.pageSize || PAGE_SIZE)))
+        if (page > lastPage) setPage(lastPage)
+      }
     } catch {
       // keep last known list
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [page, isAdmin, userFilter])
 
   useEffect(() => {
     refresh()
@@ -106,9 +137,18 @@ export function UploadTasksPage() {
     await refresh()
   }
 
-  const onRemove = async (taskId: string) => {
-    dismiss(taskId)
-    await fetch(`/api/upload-tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' }).catch(() => {})
+  const onRemove = async (task: ServerTask) => {
+    if (!confirm(`Delete the record of upload task "${task.datasetName}"?\n\nOnly the task record is removed; uploaded files stay on disk.`)) return
+    dismiss(task.id)
+    await fetch(`/api/upload-tasks/${encodeURIComponent(task.id)}`, { method: 'DELETE' }).catch(() => {})
+    await refresh()
+  }
+
+  const onClearFinished = async () => {
+    const scope = isAdmin ? (userFilter ? 'this user' : 'all users') : 'your'
+    if (!confirm(`Delete all finished upload task records for ${scope}?\n\nOnly the task records are removed; uploaded files stay on disk.`)) return
+    const params = isAdmin && userFilter ? `?userId=${encodeURIComponent(userFilter)}` : ''
+    await fetch(`/api/upload-tasks${params}`, { method: 'DELETE' }).catch(() => {})
     await refresh()
   }
 
@@ -121,22 +161,27 @@ export function UploadTasksPage() {
     const paused = st.source === 'browser' && ACTIVE.has(st.status) && !live
     return { st, live, paused }
   })
-  // Live tasks not yet visible in the server list (e.g. just created).
-  for (const live of liveTasks) {
-    if (!serverTasks.some(st => st.id === live.taskId)) {
-      rows.push({
-        st: {
-          id: live.taskId, source: 'browser', datasetName: live.datasetName,
-          format: live.format, status: live.status, totalFiles: live.totalFiles,
-          doneFiles: live.doneFiles, totalBytes: live.totalBytes, doneBytes: live.doneBytes,
-          error: live.error, createdAt: new Date(live.startedAt).toISOString(),
-          updatedAt: '', completedAt: live.finishedAt ? new Date(live.finishedAt).toISOString() : null,
-        },
-        live, paused: false,
-      })
+  // Live tasks not yet visible in the server list (e.g. just created) only
+  // appear on page 1 — later pages stay purely server-side.
+  if (page === 1) {
+    for (const live of liveTasks) {
+      if (!serverTasks.some(st => st.id === live.taskId)) {
+        rows.push({
+          st: {
+            id: live.taskId, source: 'browser', datasetName: live.datasetName,
+            format: live.format, status: live.status, totalFiles: live.totalFiles,
+            doneFiles: live.doneFiles, totalBytes: live.totalBytes, doneBytes: live.doneBytes,
+            error: live.error, createdAt: new Date(live.startedAt).toISOString(),
+            updatedAt: '', completedAt: live.finishedAt ? new Date(live.finishedAt).toISOString() : null,
+            username: user?.username ?? null,
+          },
+          live, paused: false,
+        })
+      }
     }
   }
   rows.sort((a, b) => b.st.createdAt.localeCompare(a.st.createdAt))
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
 
   return (
     <div className="flex flex-col h-full">
@@ -157,9 +202,25 @@ export function UploadTasksPage() {
             Dataset uploads keep running while you work on other pages.
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={refresh}>
-          <RefreshCw className="w-4 h-4 mr-2" /> Refresh
-        </Button>
+        <div className="flex items-center gap-2">
+          {isAdmin && (
+            <select
+              className="h-9 rounded-md border bg-background px-2 text-sm"
+              value={userFilter}
+              onChange={e => { setUserFilter(e.target.value); setPage(1) }}
+              aria-label="Filter by user"
+            >
+              <option value="">All users</option>
+              {users.map(u => <option key={u.id} value={u.id}>{u.username}</option>)}
+            </select>
+          )}
+          <Button variant="outline" size="sm" onClick={onClearFinished} title="Delete every finished/failed/cancelled task record">
+            <Trash2 className="w-4 h-4 mr-2" /> Clear finished
+          </Button>
+          <Button variant="outline" size="sm" onClick={refresh}>
+            <RefreshCw className="w-4 h-4 mr-2" /> Refresh
+          </Button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-auto px-6 pb-6">
@@ -173,6 +234,7 @@ export function UploadTasksPage() {
           <Table>
             <TableHeader>
               <TableRow>
+                {isAdmin && <TableHead>User</TableHead>}
                 <TableHead>Dataset</TableHead>
                 <TableHead>Source</TableHead>
                 <TableHead>Format</TableHead>
@@ -192,6 +254,7 @@ export function UploadTasksPage() {
                 const error = live?.error ?? st.error
                 return (
                   <TableRow key={st.id}>
+                    {isAdmin && <TableCell className="text-sm text-muted-foreground">{st.username ?? '—'}</TableCell>}
                     <TableCell className="font-medium">{st.datasetName}</TableCell>
                     <TableCell className="capitalize">{st.source}</TableCell>
                     <TableCell>{st.format}</TableCell>
@@ -210,7 +273,10 @@ export function UploadTasksPage() {
                       {paused && (
                         <div className="text-xs text-muted-foreground mt-1">Paused — reselect the folder to resume.</div>
                       )}
-                      {displayStatus === 'completed' && (
+                      {displayStatus === 'completed' && st.format === 'annotation' && (
+                        <div className="text-xs text-muted-foreground mt-1">Images are linked to the annotation set.</div>
+                      )}
+                      {displayStatus === 'completed' && st.format !== 'annotation' && (
                         <div className="text-xs text-muted-foreground mt-1">Use “Import Dataset” on the Datasets page to load it.</div>
                       )}
                     </TableCell>
@@ -229,7 +295,7 @@ export function UploadTasksPage() {
                         </Button>
                       )}
                       {!isActive && (
-                        <Button variant="ghost" size="sm" onClick={() => onRemove(st.id)}>
+                        <Button variant="ghost" size="sm" title="Delete this task record" onClick={() => onRemove(st)}>
                           <Trash2 className="w-4 h-4" />
                         </Button>
                       )}
@@ -239,6 +305,29 @@ export function UploadTasksPage() {
               })}
             </TableBody>
           </Table>
+        )}
+        {!loading && pageCount > 1 && (
+          <Pagination className="mt-4">
+            <PaginationContent>
+              <PaginationItem>
+                <PaginationPrevious
+                  aria-disabled={page <= 1}
+                  className={page <= 1 ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
+                  onClick={(e) => { e.preventDefault(); if (page > 1) setPage(page - 1) }}
+                />
+              </PaginationItem>
+              <PaginationItem>
+                <PaginationLink className="pointer-events-none">Page {page} of {pageCount}</PaginationLink>
+              </PaginationItem>
+              <PaginationItem>
+                <PaginationNext
+                  aria-disabled={page >= pageCount}
+                  className={page >= pageCount ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
+                  onClick={(e) => { e.preventDefault(); if (page < pageCount) setPage(page + 1) }}
+                />
+              </PaginationItem>
+            </PaginationContent>
+          </Pagination>
         )}
       </div>
     </div>

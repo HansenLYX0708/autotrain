@@ -123,8 +123,49 @@ export function rotateBox(box: AnnotationObject, start: Point, p: Point, snap = 
   return { ...box, kind: 'obb', angle }
 }
 
+/** Shoelace area of a polygon (absolute value). */
+export function polygonArea(points: Point[]): number {
+  let area = 0
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i], b = points[(i + 1) % points.length]
+    area += a.x * b.y - b.x * a.y
+  }
+  return Math.abs(area) / 2
+}
+
 /**
- * Axis-aligned bounding box of a box's corners, clipped to the image bounds.
+ * Sutherland–Hodgman clip of a box's corner polygon against the image
+ * rectangle [0,w]x[0,h]. Returns the convex polygon (possibly empty).
+ * Boxes may hang over the image edge while annotating; exports clip them.
+ */
+export function clipBoxToImage(
+  box: Pick<AnnotationObject, 'cx' | 'cy' | 'width' | 'height' | 'angle'>,
+  image: Pick<AnnotationImage, 'width' | 'height'>,
+): Point[] {
+  let polygon = boxCorners(box)
+  const clip = (inside: (p: Point) => boolean, intersect: (a: Point, b: Point) => Point) => {
+    if (!polygon.length) return
+    const next: Point[] = []
+    for (let i = 0; i < polygon.length; i++) {
+      const current = polygon[i], previous = polygon[(i + polygon.length - 1) % polygon.length]
+      if (inside(current)) {
+        if (!inside(previous)) next.push(intersect(previous, current))
+        next.push(current)
+      } else if (inside(previous)) {
+        next.push(intersect(previous, current))
+      }
+    }
+    polygon = next
+  }
+  clip(p => p.x >= 0, (a, b) => ({ x: 0, y: a.y + (b.y - a.y) * (0 - a.x) / (b.x - a.x || 1e-12) }))
+  clip(p => p.x <= image.width, (a, b) => ({ x: image.width, y: a.y + (b.y - a.y) * (image.width - a.x) / (b.x - a.x || 1e-12) }))
+  clip(p => p.y >= 0, (a, b) => ({ x: a.x + (b.x - a.x) * (0 - a.y) / (b.y - a.y || 1e-12), y: 0 }))
+  clip(p => p.y <= image.height, (a, b) => ({ x: a.x + (b.x - a.x) * (image.height - a.y) / (b.y - a.y || 1e-12), y: image.height }))
+  return polygon
+}
+
+/**
+ * Axis-aligned bounding box of a box's clipped polygon.
  * Used by the COCO detection export: rotated boxes become their enclosing
  * upright rectangle. Returns null when nothing is left after clipping.
  */
@@ -132,9 +173,9 @@ export function aabbFromObject(
   object: Pick<AnnotationObject, 'cx' | 'cy' | 'width' | 'height' | 'angle'>,
   image: Pick<AnnotationImage, 'width' | 'height'>,
 ): { x: number; y: number; width: number; height: number } | null {
-  const corners = boxCorners(object)
-  const xs = corners.map(p => Math.max(0, Math.min(image.width, p.x)))
-  const ys = corners.map(p => Math.max(0, Math.min(image.height, p.y)))
+  const polygon = clipBoxToImage(object, image)
+  if (!polygon.length) return null
+  const xs = polygon.map(p => p.x), ys = polygon.map(p => p.y)
   const x = Math.min(...xs), y = Math.min(...ys)
   const width = Math.max(...xs) - x, height = Math.max(...ys) - y
   return width >= 1 && height >= 1 ? { x, y, width, height } : null
@@ -152,7 +193,7 @@ export function imageIssues(image: AnnotationImage, keypointNames: string[], pos
   image.objects.forEach((object, index) => {
     const prefix = `Instance ${index + 1} (${object.label})`
     if (object.width < 1 || object.height < 1) issues.push(`${prefix}: box smaller than 1 px`)
-    if (!boxCorners(object).every(p => insideImage(p, image))) issues.push(`${prefix}: box extends outside the image`)
+    if (polygonArea(clipBoxToImage(object, image)) < 1) issues.push(`${prefix}: box lies entirely outside the image`)
     if (pose && !keypointNames.some(n => (object.keypoints[n]?.visibility ?? 0) > 0)) issues.push(`${prefix}: no supervisable keypoint`)
     for (const key of keypointNames) {
       const point = object.keypoints[key]

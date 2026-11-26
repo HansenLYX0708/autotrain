@@ -150,7 +150,7 @@ AnomalyFolder 的名称会被 slug 化（anomalib 用 datamodule `name` 拼结�
 
 ### `POST /api/datasets/upload/init`
 
-**登录**。分片上传初始化，同时创建 `UploadTask` 行（`source='browser'`）。body：`datasetName`, `format`, `totalFiles`, `totalSize`, `files`, `confirmedOverwrite`。**此处做存储配额检查**，不足返回 403；同名 labelme 且未确认时返回 `requiresConfirmation`。传 `resumeUploadId` + `files` 可恢复既有任务，返回各文件已上传的分片下标。
+**登录**。分片上传初始化，同时创建 `UploadTask` 行（`source='browser'`）。body：`datasetName`, `format`（`COCO` \| `labelme` \| `annotation`）, `totalFiles`, `totalSize`, `files`, `confirmedOverwrite`。**此处做存储配额检查**，不足返回 403；同名 labelme 且未确认时返回 `requiresConfirmation`；`annotation` 格式目标为 `{userDatabasePath}/{username}/annotation/{datasetName}`，同名目录存在时**合并**（同名文件覆盖、新文件追加，不清空、不确认，`overwrite=false`）。传 `resumeUploadId` + `files` 可恢复既有任务，返回各文件已上传的分片下标。
 
 ### `POST /api/datasets/upload/chunk`
 
@@ -167,15 +167,19 @@ AnomalyFolder 的名称会被 slug 化（anomalib 用 datamodule `name` 拼结�
 
 ### `GET /api/upload-tasks`
 
-**登录**。本人的上传任务，新→旧，最多 100 条。读取时会把仍停在 `pending`/`uploading`/`finalizing` 且没有活动 runner 的 server 任务标记为 `failed`（“Interrupted by server restart”）。
+**登录**。服务端分页：`?page=1&pageSize=20`（pageSize 1–100，默认 20），返回 `{success, data, total, page, pageSize}`，每行附 `username`（任务所有者）。普通用户只见本人任务；**admin** 可见全部，并可加 `?userId=<id>` 按单个用户过滤（普通用户的该参数被忽略）。读取时会把仍停在 `pending`/`uploading`/`finalizing` 且没有活动 runner 的 server 任务标记为 `failed`（“Interrupted by server restart”）。
+
+### `DELETE /api/upload-tasks`
+
+**登录**。批量删除范围内所有**非活动**任务记录（非 `pending`/`uploading`/`finalizing`）：普通用户删自己的，admin 删全部（或加 `?userId=<id>` 只删某用户的）。返回 `{success, deleted}`；只删记录，不动数据集文件。
 
 ### `GET /api/upload-tasks/[id]` / `DELETE /api/upload-tasks/[id]`
 
-**登录** + 本人任务。DELETE 仅允许非活动状态（先 cancel），只删记录不删数据目录。
+**登录** + 本人任务（admin 不限）。DELETE 仅允许非活动状态（先 cancel），只删记录不删数据目录。
 
 ### `POST /api/upload-tasks/[id]/cancel`
 
-**登录** + 本人任务。server 任务置取消标志（runner 自行清理半成品目录）；browser 任务标记 `cancelled` 使后续 chunk 被拒，并删除 `.uploads/<id>` 临时目录。已完成任务的 `targetDir` 不会被删除。
+**登录** + 本人任务（admin 不限）。server 任务置取消标志（runner 自行清理半成品目录）；browser 任务标记 `cancelled` 使后续 chunk 被拒，并删除 `.uploads/<id>` 临时目录（按**任务所有者**的用户名解析）。已完成任务的 `targetDir` 不会被删除。
 
 ### `POST /api/upload-tasks/server-import`
 
@@ -524,15 +528,22 @@ body：`projectId`（必填）, `name`（必填）, `type`（`eval` \| `infer`�
 - `POST`：body 为 `autotrain-localization` v1 项目（`id` UUID、`name`、`labels`、`keypointNames`、`images`）。验证结构、重复实例/图片、类别与点位引用；允许未完成草稿。返回 `{success:true,data:{id}}`。无效数据返回 400，大于 20 MB 返回 413。
 - 保存路径：`annotations/{userId}/projects/{id}.json`，先写临时文件再原子替换。项目含旋转框、实例关键点、可见性、采集批次、划分和确认状态，不含原图，不修改数据库。每次保存同时把集合标记为 active 并重置自动归档计时（保存已归档集合会重新激活它）。
 - 生命周期元数据存于同目录的 `<id>.meta.json` 边车文件（`src/lib/annotation-store.ts`）：`{status, activeSince, archivedAt?, archivedReason?: 'auto'|'manual', createdAt}`。无边车文件视为 active，`activeSince`/`createdAt` 取项目文件 mtime/birthtime——因此早于 7 天的历史集合在首次列举时自动归档（有意行为）。懒归档在 list/get 时应用并持久化。`ARCHIVE_AFTER_DAYS = 7`，自**最后一次保存**起算。
-- `GET ?status=active|archived|all&q=`（默认 `active`，数据集导入对话框和编辑器「打开已保存项目」只见 active）：返回 `{success:true,data:[{id,name,images,reviewedImages,instances,labels,status,activeSince,archiveAt,archivedAt,archivedReason,createdAt,modified}]}`，`archiveAt` 仅 active 时返回（activeSince+7d）。
-- `GET ?id=<UUID>`：返回完整项目，归档集合也可读取；非法 ID 返回 400，不存在/非本人项目返回 404。
+- `GET ?status=active|archived|all&q=`（默认 `active`，数据集导入对话框和编辑器「打开已保存项目」只见 active）：返回 `{success:true,data:[{id,name,images,reviewedImages,instances,labels,status,activeSince,archiveAt,archivedAt,archivedReason,createdAt,modified,imageFolder?,imagesRoot?}]}`，`archiveAt` 仅 active 时返回（activeSince+7d）。`imageFolder` 为 meta 边车中记录的相对图片目录（`annotation/<上传目录>/<所选顶层目录>`），`imagesRoot` 为其解析后的绝对路径（`userDatabasePath/<username>/annotation/<imageFolder>`，需经 `isInside` 校验）。
+- `GET ?id=<UUID>`：返回 `{success:true, data: 完整项目, meta: {imageFolder, imagesRoot}}`，归档集合也可读取；非法 ID 返回 400，不存在/非本人项目返回 404。
 
 ### `PATCH | DELETE /api/annotation/projects/[id]`
 
 **管理员**，同样只限当前管理员自己的存储目录。
 
-- `PATCH`：`{name?, status?: 'active'|'archived'}`，至少一项。改名原子重写项目 JSON 并重新校验；激活把 `activeSince` 重置为现在，归档记 `archivedAt`/`archivedReason: 'manual'`。
+- `PATCH`：`{name?, status?: 'active'|'archived', imageFolder?}`，至少一项。改名原子重写项目 JSON 并重新校验；激活把 `activeSince` 重置为现在，归档记 `archivedAt`/`archivedReason: 'manual'`。`imageFolder` 必须是正斜杠相对路径（无 `..`、反斜杠或盘符，各段非空），写入 meta 边车；保存/改名/状态切换都会保留它。
 - `DELETE`：删除项目 JSON 和 meta 边车；不触碰源图片。
+
+### `GET /api/annotation/projects/[id]/images`
+
+**管理员**。基于 `imageFolder` 链接的服务器图片：
+
+- 无参数：`{success, data: {imagesRoot, names[]}}` —— 项目图片名中实际存在于 imagesRoot 下的列表。
+- `?name=<image.name>`：返回图片字节（按扩展名给 Content-Type，`isInside` 校验，越界/不存在返回 404）。
 
 Labelme→COCO、Labelme→PaddleSeg、合并 Labelme 到 COCO 三个旧转换接口遇到 `point` 或 `flags.autotrain_obb=true` 时返回 400，提示使用定位数据准备工具，避免悄悄丢失关键点/方向监督。
 

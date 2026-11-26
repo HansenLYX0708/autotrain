@@ -1,10 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { mkdir } from 'fs/promises'
 import { requireAdmin } from '@/lib/auth'
+import { db } from '@/lib/db'
 import { projectSchema } from '@/lib/localization-annotations'
 import {
-  listAnnotationSets, projectsDir, readAnnotationProject, saveAnnotationSet, validId,
+  listAnnotationSets, projectsDir, readAnnotationSet, resolveAnnotationImagesRoot,
+  saveAnnotationSet, validId,
 } from '@/lib/annotation-store'
+
+/** imagesRoot needs the owner's username + the shared storage root. */
+async function imagesRootResolver(userId: string) {
+  const [user, systemConfig] = await Promise.all([
+    db.user.findUnique({ where: { id: userId }, select: { username: true } }),
+    db.systemConfig.findFirst(),
+  ])
+  const userDatabasePath = (systemConfig as any)?.userDatabasePath as string | undefined
+  const username = user?.username
+  return (imageFolder?: string) =>
+    username ? resolveAnnotationImagesRoot(userDatabasePath, username, imageFolder) : undefined
+}
 
 export async function GET(request: NextRequest) {
   const auth = await requireAdmin(request)
@@ -16,12 +30,16 @@ export async function GET(request: NextRequest) {
   try {
     if (id) {
       // Single-project fetch works for archived sets too (the editor can reopen them).
-      const project = await readAnnotationProject(root, id)
-      return NextResponse.json({ success: true, data: project })
+      const { project, meta } = await readAnnotationSet(root, id)
+      const resolve = await imagesRootResolver(auth.userId)
+      return NextResponse.json({
+        success: true, data: project,
+        meta: { imageFolder: meta.imageFolder, imagesRoot: resolve(meta.imageFolder) },
+      })
     }
     const statusParam = params.get('status')
     const status = statusParam === 'archived' || statusParam === 'all' ? statusParam : 'active'
-    const data = await listAnnotationSets(auth.userId, { status, q: params.get('q') ?? undefined })
+    const data = await listAnnotationSets(auth.userId, { status, q: params.get('q') ?? undefined }, await imagesRootResolver(auth.userId))
     return NextResponse.json({ success: true, data })
   } catch (error) {
     const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'

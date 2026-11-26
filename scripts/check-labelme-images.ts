@@ -133,6 +133,9 @@ async function main() {
   assert.throws(() => fromLabelme(orphan, sample.name), /group_id/);
   assert.ok(localizationConversionError(exported));
   assert.equal(localizationConversionError({ shapes: [{ shape_type: "rectangle" }] }), null);
+  const partiallyOutside = structuredClone(sample);
+  partiallyOutside.objects[0].cx = -5;
+  assert.ok(!imageIssues(partiallyOutside, keys).some(s => s.includes("outside")));
   const outOfBounds = structuredClone(sample);
   outOfBounds.objects[0].cx = -100;
   assert.ok(imageIssues(outOfBounds, keys).some(s => s.includes("outside")));

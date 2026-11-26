@@ -137,6 +137,40 @@ class LocalizationTests(unittest.TestCase):
             image["objects"][0]["keypoints"] = {}
         validate(project, pose=False)
 
+    def test_partially_outside_obb_clips_at_export(self):
+        project = fixture()
+        image = project["images"][0]
+        obj = image["objects"][0]
+        obj["cx"] = 95  # right tip crosses the image edge
+        # Partially outside is allowed: validate passes and the label is clipped.
+        validate(project, pose=False)
+        line = label_line(obj, image, project["labels"], project["keypointNames"], "obb")
+        values = list(map(float, line.split()))
+        self.assertEqual(len(values), 9)
+        self.assertEqual(values[0], 0)
+        self.assertTrue(all(0.0 <= v <= 1.0 for v in values[1:]))
+        xs, ys = values[1::2], values[2::2]
+        self.assertGreaterEqual(min(xs), 0.0)
+        self.assertLessEqual(max(xs), 1.0)
+        # The emitted rectangle really is clipped — the original tip was at x≈1.17.
+        self.assertLessEqual(max(xs), 1.0 + 1e-9)
+        self.assertLess(max(xs) * image["width"], 100.5)
+
+        # A box fully inside produces the same label line as before (no refit).
+        inside = label_line(fixture()["images"][0]["objects"][0], image,
+                            project["labels"], project["keypointNames"], "obb")
+        norm = lambda v, size: min(1.0, max(0.0, v / size))
+        expected = "0 " + " ".join("{:.9g}".format(v) for x, y in
+                                   corners(fixture()["images"][0]["objects"][0])
+                                   for v in (norm(x, 100), norm(y, 100)))
+        self.assertEqual(inside, expected)
+
+        # A box entirely outside still fails validation.
+        project = fixture()
+        project["images"][0]["objects"][0]["cx"] = -100
+        with self.assertRaises(ValueError):
+            validate(project, pose=False)
+
     def test_prepare_round_trip_and_leakage(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

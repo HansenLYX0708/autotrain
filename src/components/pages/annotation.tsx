@@ -13,9 +13,10 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { useAuth } from '@/contexts/auth-context'
+import { useUploadManager } from '@/contexts/upload-manager'
 import { resolveUploadedLabelmeImage, type ImageNameIndex } from '@/lib/labelme-image-match'
 import { toast } from '@/hooks/use-toast'
-import { Download, Save, Undo2, Redo2, Trash2, ZoomIn, ZoomOut, FolderOpen, Crosshair, MousePointer2, Square, RotateCw, Archive, ArchiveRestore, Pencil, Plus } from 'lucide-react'
+import { Download, Save, Undo2, Redo2, Trash2, ZoomIn, ZoomOut, FolderOpen, Crosshair, MousePointer2, Square, RotateCw, Archive, ArchiveRestore, Pencil, Plus, UploadCloud } from 'lucide-react'
 import {
   type AnnotationImage, type AnnotationObject, type AnnotationProject, type Point, type Split,
   boxCorners, boxFromThreePoints, containsPoint, fromLabelme, imageIssues, insideImage,
@@ -62,6 +63,8 @@ type AnnotationSetRow = {
 
 const clampZoom = (value: number) => Math.min(20, Math.max(0.02, value))
 const SETS_PAGE_SIZE = 20
+/** Revoking a server URL is harmless but pointless — only blob URLs need it. */
+const revokeAsset = (asset: Asset) => { if (asset.url.startsWith('blob:')) URL.revokeObjectURL(asset.url) }
 
 /**
  * "Annotation sets" management tab: lists saved sets (active / archived / all),
@@ -226,6 +229,7 @@ function AnnotationSetsPanel({ refresh, onOpen, onNew }: { refresh: number; onOp
 
 export function AnnotationPage() {
   const { user } = useAuth()
+  const { startBrowserUpload } = useUploadManager()
   const [history, dispatch] = useReducer(reducer, undefined, () => ({ present: newProject(), past: [], future: [] }))
   const project = history.present
   const [saved, setSaved] = useState<AnnotationProject | null>(null)
@@ -264,6 +268,12 @@ export function AnnotationPage() {
   const [confidence, setConfidence] = useState(0.25)
   const [predictionProgress, setPredictionProgress] = useState('')
   const stopPrediction = useRef(false)
+  // Locally linked image Files (name -> File) for "Upload images to server".
+  const localFiles = useRef(new Map<string, File>())
+  const linkedTopFolder = useRef<string | null>(null)
+  const [setMeta, setSetMeta] = useState<{ imageFolder?: string; imagesRoot?: string } | null>(null)
+  const [uploadOpen, setUploadOpen] = useState(false)
+  const [uploadFolder, setUploadFolder] = useState('')
   const image = project.images[index]
   const selected = image?.objects.find(o => o.id === selectedId)
   const activeLabel = project.labels.includes(label) ? label : project.labels[0]
@@ -276,7 +286,7 @@ export function AnnotationPage() {
   }
 
   useEffect(() => { assetsRef.current = assets }, [assets])
-  useEffect(() => () => Object.values(assetsRef.current).forEach(a => URL.revokeObjectURL(a.url)), [])
+  useEffect(() => () => Object.values(assetsRef.current).forEach(revokeAsset), [])
   useEffect(() => {
     if (!dirty) return
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
@@ -348,8 +358,8 @@ export function AnnotationPage() {
     el.addEventListener('wheel', wheel, { passive: false })
     return () => el.removeEventListener('wheel', wheel)
   })
-  const save = useCallback(async () => {
-    if (busy || !project.images.length) return
+  const save = useCallback(async (): Promise<boolean> => {
+    if (busy || !project.images.length) return false
     setBusy(true)
     try {
       const snapshot = projectSchema.parse(project)
@@ -361,7 +371,8 @@ export function AnnotationPage() {
       setSaved(project)
       setSetsVersion(v => v + 1)
       toast({ title: 'Project saved', description: 'Annotations, templates and splits were saved to the server; source images stay in your local folder.' })
-    } catch (error) { report(error) } finally { setBusy(false) }
+      return true
+    } catch (error) { report(error); return false } finally { setBusy(false) }
   }, [busy, project])
 
   function removeSelected() {
@@ -407,6 +418,14 @@ export function AnnotationPage() {
     try {
       const relative = (file: File) => file.webkitRelativePath ? file.webkitRelativePath.split('/').slice(1).join('/') : file.name
       const imageFiles = files.filter(f => /\.(png|jpe?g|bmp|webp)$/i.test(f.name))
+      // Keep the Files around so they can be pushed to the server afterwards;
+      // webkitRelativePath still carries the picked top folder.
+      const fileMap = new Map<string, File>()
+      let topFolder: string | null = null
+      for (const file of imageFiles) {
+        fileMap.set(relative(file), file)
+        if (!topFolder && file.webkitRelativePath) topFolder = file.webkitRelativePath.split('/')[0] || null
+      }
       const imageIndex: ImageNameIndex = { byName: new Map(), byStem: new Map() }
       for (const file of imageFiles) {
         for (const [map, key] of [[imageIndex.byName, file.name.toLowerCase()], [imageIndex.byStem, file.name.replace(/\.[^.]+$/, '').toLowerCase()]] as const) {
@@ -461,26 +480,57 @@ export function AnnotationPage() {
       }
       records.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
       const next = projectSchema.parse({ ...project, labels: [...labels], keypointNames: [...names], images: records })
-      Object.values(assetsRef.current).forEach(a => URL.revokeObjectURL(a.url))
+      Object.values(assetsRef.current).forEach(revokeAsset)
       assetsRef.current = loaded
       setAssets(loaded)
+      localFiles.current = fileMap
+      linkedTopFolder.current = topFolder
       if (JSON.stringify(next) !== JSON.stringify(project)) edit(next)
       navigate(0)
       fit(records[0].width, records[0].height)
       toast({ title: 'Images loaded', description: `${Object.keys(loaded).length} images; existing annotations were kept. Link the same image root when reopening this project.` })
     } catch (error) {
-      Object.values(loaded).forEach(a => URL.revokeObjectURL(a.url))
+      Object.values(loaded).forEach(revokeAsset)
       report(error)
     } finally { setBusy(false) }
   }
 
-  function loadProject(raw: unknown): boolean {
+  /** Point the editor at the images previously uploaded for this set. */
+  async function loadServerAssets(next: AnnotationProject) {
+    try {
+      const response = await fetch(`/api/annotation/projects/${next.id}/images`)
+      const result = await response.json()
+      if (!response.ok || !result.success) return
+      const names = new Set<string>(result.data.names)
+      const loaded: Record<string, Asset> = {}
+      for (const item of next.images) {
+        if (names.has(item.name)) {
+          loaded[item.name] = {
+            url: `/api/annotation/projects/${next.id}/images?name=${encodeURIComponent(item.name)}`,
+            width: item.width, height: item.height,
+          }
+        }
+      }
+      if (!Object.keys(loaded).length) return
+      Object.values(assetsRef.current).forEach(revokeAsset)
+      assetsRef.current = loaded
+      setAssets(loaded)
+      toast({ title: 'Images loaded from the server', description: `${Object.keys(loaded).length} images from the linked server folder.` })
+    } catch {
+      // The link stays valid; the user can still pick a local folder.
+    }
+  }
+
+  function loadProject(raw: unknown, meta?: { imageFolder?: string; imagesRoot?: string } | null): boolean {
     const next = projectSchema.parse(raw)
     if (dirty && !window.confirm('The current project has unsaved changes. Open another project anyway?')) return false
     cancelGesture()
-    Object.values(assetsRef.current).forEach(a => URL.revokeObjectURL(a.url))
+    Object.values(assetsRef.current).forEach(revokeAsset)
     assetsRef.current = {}
     setAssets({})
+    localFiles.current = new Map()
+    linkedTopFolder.current = null
+    setSetMeta(meta ?? null)
     dispatch({ type: 'load', project: next })
     setSaved(next)
     setIndex(0)
@@ -488,7 +538,12 @@ export function AnnotationPage() {
     setLabel(next.labels[0])
     setKeypointName(next.keypointNames[0] ?? '')
     setServerProjects(null)
-    toast({ title: 'Annotations restored', description: 'Click "Link image folder" to choose the source image root.' })
+    if (meta?.imageFolder) {
+      toast({ title: 'Annotations restored', description: 'Loading images from the linked server folder…' })
+      void loadServerAssets(next)
+    } else {
+      toast({ title: 'Annotations restored', description: 'Click "Link image folder" to choose the source image root.' })
+    }
     return true
   }
 
@@ -497,7 +552,44 @@ export function AnnotationPage() {
       const response = await fetch(`/api/annotation/projects?id=${encodeURIComponent(id)}`)
       const result = await response.json()
       if (!response.ok) throw new Error(result.error)
-      if (loadProject(result.data)) setTab('editor')
+      if (loadProject(result.data, result.meta)) setTab('editor')
+    } catch (error) { report(error) }
+  }
+
+  async function openUploadDialog() {
+    // The set must exist on the server before its meta can carry the link.
+    if (!saved || dirty) {
+      const ok = await save()
+      if (!ok) return
+    }
+    const sanitize = (value: string) => value.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '')
+    setUploadFolder(setMeta?.imageFolder?.split('/')[0] || sanitize(project.name) || `set-${project.id.slice(0, 8)}`)
+    setUploadOpen(true)
+  }
+
+  async function uploadImagesToServer() {
+    const folderName = uploadFolder.trim()
+    if (!/^[a-zA-Z0-9_-]+$/.test(folderName)) {
+      report(new Error('Folder name can only contain letters, numbers, underscores and hyphens'))
+      return
+    }
+    const files = project.images.filter(item => localFiles.current.has(item.name)).map(item => localFiles.current.get(item.name)!)
+    if (!files.length) { report(new Error('No locally linked images to upload')); return }
+    setUploadOpen(false)
+    const result = await startBrowserUpload({ files, datasetName: folderName, format: 'annotation' })
+    if (!result.started) { report(new Error(result.message || 'The upload could not be started')); return }
+    // webkitRelativePath keeps the picked top folder: the server image root is
+    // annotation/<folderName>/<topFolder>, and image.name is relative to it.
+    const top = linkedTopFolder.current
+    const imageFolder = top ? `${folderName}/${top}` : folderName
+    try {
+      const response = await fetch(`/api/annotation/projects/${project.id}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ imageFolder }),
+      })
+      const patch = await response.json()
+      if (!response.ok) throw new Error(patch.error)
+      setSetMeta(previous => ({ ...previous, imageFolder }))
+      toast({ title: 'Image upload started', description: `Files upload to annotation/${folderName} in the background and are linked to this set; track progress on the Upload Tasks page.` })
     } catch (error) { report(error) }
   }
   function newAnnotationSet() {
@@ -551,7 +643,6 @@ export function AnnotationPage() {
         width: Math.abs(p.x - points[0].x), height: Math.abs(p.y - points[0].y), angle: 0,
       }
       if (geometry.width < 1 || geometry.height < 1) throw new Error('Box width and height must be at least 1 px')
-      if (!boxCorners(geometry).every(q => insideImage(q, image))) throw new Error('Rotated box extends outside the image; adjust the third point')
       const object: AnnotationObject = { ...geometry, id: uuid(), label: activeLabel, kind: tool, keypoints: {} }
       editImage({ ...image, reviewed: false, objects: [...image.objects, object] })
       setSelectedId(object.id)
@@ -572,14 +663,21 @@ export function AnnotationPage() {
     if (d.handle) {
       const resized = d.handle === 'rotate' ? rotateBox(d.object, d.start, p, event.shiftKey) :
         resizeBox(d.object, p, ...d.handle.split(',').map(Number) as [number, number])
-      if (boxCorners(resized).every(point => insideImage(point, image))) setPreview(resized)
+      // Box corners may leave the image (clipped at export); resizeBox keeps w/h ≥ 1.
+      setPreview(resized)
     } else if (d.key && d.object.keypoints[d.key]) {
       const point = { ...d.object.keypoints[d.key], x: Math.max(0, Math.min(image.width, p.x)), y: Math.max(0, Math.min(image.height, p.y)) }
       setPreview({ ...d.object, keypoints: { ...d.object.keypoints, [d.key]: point } })
     } else {
-      const positions = [...boxCorners(d.object), ...Object.values(d.object.keypoints).filter(k => k.visibility > 0)]
-      const dx = Math.max(-Math.min(...positions.map(q => q.x)), Math.min(image.width - Math.max(...positions.map(q => q.x)), p.x - d.start.x))
-      const dy = Math.max(-Math.min(...positions.map(q => q.y)), Math.min(image.height - Math.max(...positions.map(q => q.y)), p.y - d.start.y))
+      // Moving keeps visible keypoints and the box CENTER inside the image;
+      // the box corners are allowed to hang over the edge.
+      const positions = Object.values(d.object.keypoints).filter(k => k.visibility > 0)
+      const minX = positions.length ? Math.min(...positions.map(q => q.x)) : Infinity
+      const maxX = positions.length ? Math.max(...positions.map(q => q.x)) : -Infinity
+      const minY = positions.length ? Math.min(...positions.map(q => q.y)) : Infinity
+      const maxY = positions.length ? Math.max(...positions.map(q => q.y)) : -Infinity
+      const dx = Math.max(-minX, -d.object.cx, Math.min(image.width - maxX, image.width - d.object.cx, p.x - d.start.x))
+      const dy = Math.max(-minY, -d.object.cy, Math.min(image.height - maxY, image.height - d.object.cy, p.y - d.start.y))
       setPreview({ ...d.object, cx: d.object.cx + dx, cy: d.object.cy + dy,
         keypoints: Object.fromEntries(Object.entries(d.object.keypoints).map(([name, point]) => [name, point.visibility ? { ...point, x: point.x + dx, y: point.y + dy } : point])),
       })
@@ -716,6 +814,9 @@ export function AnnotationPage() {
               <input type="file" className="hidden" multiple {...{ webkitdirectory: '', directory: '' }}
                 disabled={busy} onChange={e => { void loadFolder(Array.from(e.target.files ?? [])); e.target.value = '' }} />
             </label>
+            <Button className="w-full" variant="outline" disabled={busy || !project.images.some(item => localFiles.current.has(item.name))} onClick={() => void openUploadDialog()}>
+              <UploadCloud className="mr-1 size-4" />Upload images to server
+            </Button>
             <label className="block cursor-pointer text-sm underline">Import project JSON
               <input type="file" accept=".json" className="hidden" disabled={busy} onChange={async e => {
                 const file = e.target.files?.[0]
@@ -758,7 +859,7 @@ export function AnnotationPage() {
           </p>
           <div ref={viewport} className="relative h-[600px] overflow-auto rounded border bg-slate-950">
             {image && asset ? <svg ref={svg} width={image.width * zoom} height={image.height * zoom} viewBox={`0 0 ${image.width} ${image.height}`}
-              className="block touch-none select-none" style={{ maxWidth: 'none', cursor: tool === 'select' ? 'default' : 'crosshair' }}
+              className="block touch-none select-none" style={{ maxWidth: 'none', overflow: 'visible', cursor: tool === 'select' ? 'default' : 'crosshair' }}
               aria-label="Annotation canvas" onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp}
               onPointerCancel={cancelGesture} onContextMenu={e => e.preventDefault()}>
               <image href={asset.url} width={image.width} height={image.height} />
@@ -898,9 +999,18 @@ export function AnnotationPage() {
               const response = await fetch(`/api/annotation/projects?id=${encodeURIComponent(p.id)}`)
               const result = await response.json()
               if (!response.ok) throw new Error(result.error)
-              loadProject(result.data)
+              loadProject(result.data, result.meta)
             } catch (error) { report(error) }
           }}>{p.name} · {p.images} images · {new Date(p.modified).toLocaleString()}</Button>)}
+        </div>
+      </DialogContent></Dialog>
+      <Dialog open={uploadOpen} onOpenChange={setUploadOpen}><DialogContent className="sm:max-w-md"><DialogHeader><DialogTitle>Upload images to server</DialogTitle><DialogDescription>The locally linked images are uploaded in the background to annotation/&lt;folder&gt; under your storage directory and linked to this annotation set.</DialogDescription></DialogHeader>
+        <div className="space-y-3">
+          <label className="block text-sm">Server folder name
+            <Input className="mt-1" value={uploadFolder} onChange={event => setUploadFolder(event.target.value)} />
+          </label>
+          <p className="text-xs text-muted-foreground">Letters, numbers, underscores and hyphens only. Uploading into an existing folder merges: same-named files are overwritten, new files are added — nothing is deleted. Track progress on the Upload Tasks page.</p>
+          <Button disabled={busy || !/^[a-zA-Z0-9_-]+$/.test(uploadFolder.trim())} onClick={() => void uploadImagesToServer()}>Start upload</Button>
         </div>
       </DialogContent></Dialog>
       <Dialog open={validation !== null} onOpenChange={open => !open && setValidation(null)}><DialogContent className="sm:max-w-2xl"><DialogHeader><DialogTitle>Training data check</DialogTitle><DialogDescription>Drafts can be saved; these issues must be resolved before preparing training data.</DialogDescription></DialogHeader>

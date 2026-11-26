@@ -73,6 +73,16 @@ check("a fully clipped box returns null", () => {
   assert.equal(aabbFromObject({ ...rect(), cx: 130 }, { width: 100, height: 100 }), null);
 });
 
+check("a partially-outside rotated box exports the clipped polygon's AABB", () => {
+  // 40x20 at 30° centered at x=95: the right tip (x≈117.3) is clipped to 100,
+  // the left tip (x≈72.7) survives, so the AABB is the clipped polygon's.
+  const box = aabbFromObject({ ...obb(30), cx: 95 }, { width: 100, height: 100 });
+  assert.ok(box);
+  assert.ok(Math.abs(box!.x - (95 - 22.3205)) < 1e-3);
+  assert.ok(Math.abs(box!.width - (100 - (95 - 22.3205))) < 1e-3);
+  assert.ok(box!.x + box!.width <= 100 + 1e-6);
+});
+
 check("detect split counts and rotatedConverted", () => {
   const source = project([
     image("a.png", "train", [rect()]),

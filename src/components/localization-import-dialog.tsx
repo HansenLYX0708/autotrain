@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Label } from './ui/label'
@@ -16,7 +16,9 @@ type ImportReport = {
 export function LocalizationImportDialog({ onImported }: { onImported: () => void }) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [projects, setProjects] = useState<{ id: string; name: string; images: number }[]>([])
+  const [projects, setProjects] = useState<{ id: string; name: string; images: number; imagesRoot?: string }[]>([])
+  // Track the last auto-filled imagesRoot so a manual edit is not clobbered.
+  const autoFilled = useRef('')
   const [form, setForm] = useState({
     annotationProjectId: '', imagesRoot: '', name: '', task: 'obb', splitMode: 'existing',
     valRatio: 0.2, testRatio: 0.2, seed: 42, createConfigs: 'dataset', detectFramework: 'TorchDet',
@@ -62,7 +64,17 @@ export function LocalizationImportDialog({ onImported }: { onImported: () => voi
       </DialogHeader>
       <fieldset disabled={busy || Boolean(created)} className="space-y-4">
         <div className="space-y-1"><Label htmlFor="localization-source">Active annotation set</Label>
-          <select id="localization-source" className="h-10 w-full rounded border bg-background px-3" value={form.annotationProjectId} onChange={event => change({ annotationProjectId: event.target.value })}>
+          <select id="localization-source" className="h-10 w-full rounded border bg-background px-3" value={form.annotationProjectId} onChange={event => {
+            const patch: Partial<typeof form> = { annotationProjectId: event.target.value }
+            // Prefill the image root from the set's uploaded folder while the
+            // field is still untouched or holds the previous auto-fill.
+            const root = projects.find(project => project.id === event.target.value)?.imagesRoot
+            if (root && (!form.imagesRoot || form.imagesRoot === autoFilled.current)) {
+              patch.imagesRoot = root
+              autoFilled.current = root
+            }
+            change(patch)
+          }}>
             <option value="">Select annotation project</option>
             {projects.map(project => <option key={project.id} value={project.id}>{project.name} · {project.images} images · {project.id.slice(0, 8)}</option>)}
           </select>

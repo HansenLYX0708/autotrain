@@ -31,6 +31,13 @@ export interface AnnotationSetMeta {
   archivedAt?: string
   archivedReason?: ArchivedReason
   createdAt: string
+  /**
+   * Server image root for the set's pictures, relative to the owner's
+   * `annotation/` upload dir (`"<uploadFolder>/<pickedTopFolder>"`, forward
+   * slashes). Set by the "Upload images to server" flow; resolved to an
+   * absolute `imagesRoot` at read time.
+   */
+  imageFolder?: string
 }
 
 export interface AnnotationSetSummary extends AnnotationSetMeta {
@@ -44,6 +51,25 @@ export interface AnnotationSetSummary extends AnnotationSetMeta {
   archiveAt?: string
   /** Project file mtime — "last saved". */
   modified: string
+  /** Relative server image folder (from the meta sidecar), if linked. */
+  imageFolder?: string
+  /** Absolute server image root (resolved against the owner's storage), if linked. */
+  imagesRoot?: string
+}
+
+/**
+ * Resolve a set's relative `imageFolder` to an absolute path inside the
+ * owner's `annotation/` storage. Returns undefined when unset or unsafe.
+ */
+export function resolveAnnotationImagesRoot(
+  userDatabasePath: string | null | undefined,
+  username: string,
+  imageFolder?: string,
+): string | undefined {
+  if (!userDatabasePath || !imageFolder) return undefined
+  const userRoot = path.join(userDatabasePath, username)
+  const root = path.resolve(userRoot, 'annotation', imageFolder)
+  return isInside(userRoot, root) ? root : undefined
 }
 
 export const projectsDir = (userId: string) =>
@@ -93,6 +119,7 @@ async function effectiveMeta(
     ...(stored?.status === 'archived' && typeof stored.archivedAt === 'string'
       ? { archivedAt: stored.archivedAt, archivedReason: stored.archivedReason === 'manual' ? 'manual' : 'auto' }
       : {}),
+    ...(typeof stored?.imageFolder === 'string' ? { imageFolder: stored.imageFolder } : {}),
   }
   if (meta.status === 'active' && Date.now() - Date.parse(meta.activeSince) > ARCHIVE_AFTER_DAYS * 86400e3) {
     meta = { ...meta, status: 'archived', archivedAt: new Date().toISOString(), archivedReason: 'auto' }
@@ -121,7 +148,13 @@ export async function readAnnotationSet(
   }
 }
 
-function summarize(id: string, project: AnnotationProject, meta: AnnotationSetMeta, modified: string): AnnotationSetSummary {
+function summarize(
+  id: string,
+  project: AnnotationProject,
+  meta: AnnotationSetMeta,
+  modified: string,
+  imagesRootFor?: (imageFolder?: string) => string | undefined,
+): AnnotationSetSummary {
   return {
     id,
     name: project.name,
@@ -138,12 +171,15 @@ function summarize(id: string, project: AnnotationProject, meta: AnnotationSetMe
     archivedReason: meta.archivedReason,
     createdAt: meta.createdAt,
     modified,
+    imageFolder: meta.imageFolder,
+    imagesRoot: imagesRootFor?.(meta.imageFolder),
   }
 }
 
 export async function listAnnotationSets(
   userId: string,
   options: { status?: AnnotationSetStatus | 'all'; q?: string } = {},
+  imagesRootFor?: (imageFolder?: string) => string | undefined,
 ): Promise<AnnotationSetSummary[]> {
   const dir = projectsDir(userId)
   const files = await fs.readdir(dir).catch((error: NodeJS.ErrnoException) => {
@@ -156,7 +192,7 @@ export async function listAnnotationSets(
     .filter(validId)
   const sets = await Promise.all(ids.map(async id => {
     const { project, meta, modified } = await readAnnotationSet(dir, id)
-    return summarize(id, project, meta, modified)
+    return summarize(id, project, meta, modified, imagesRootFor)
   }))
   const status = options.status ?? 'active'
   const q = options.q?.trim().toLowerCase() || ''
@@ -181,6 +217,8 @@ export async function saveAnnotationSet(dir: string, project: AnnotationProject)
     createdAt: typeof stored?.createdAt === 'string'
       ? stored.createdAt
       : (previous?.birthtime || new Date()).toISOString(),
+    // Saving must not drop the server image link written by PATCH.
+    ...(typeof stored?.imageFolder === 'string' ? { imageFolder: stored.imageFolder } : {}),
   }
   await writeJsonAtomic(metaPath(dir, id), meta)
 }
@@ -192,6 +230,15 @@ export async function setAnnotationSetStatus(dir: string, id: string, status: An
   const next: AnnotationSetMeta = status === 'archived'
     ? { ...meta, status, archivedAt: new Date().toISOString(), archivedReason: 'manual' }
     : { ...meta, status, archivedAt: undefined, archivedReason: undefined, activeSince: new Date().toISOString() }
+  await writeJsonAtomic(metaPath(dir, id), next)
+  return next
+}
+
+/** Set or update the relative server image folder link on the meta sidecar. */
+export async function setAnnotationSetImageFolder(dir: string, id: string, imageFolder: string) {
+  const stats = await fs.stat(projectPath(dir, id))
+  const meta = await effectiveMeta(dir, id, stats)
+  const next: AnnotationSetMeta = { ...meta, imageFolder }
   await writeJsonAtomic(metaPath(dir, id), next)
   return next
 }

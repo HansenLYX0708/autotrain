@@ -7,6 +7,23 @@ framework environments and model weights are reused from the existing installati
 
 ## Changes included
 
+New since the 2026-11-24 update package:
+
+- **Upload Tasks page**: server-side pagination (20 per page), a "Clear
+  finished" bulk cleanup for non-active task records, and confirmation on
+  record deletes. Admins see and can act on every user's tasks, with a User
+  column and a user filter.
+- **Annotation image upload**: the localization annotation editor can push the
+  linked local image folder to the server (`annotation/<folder>` under your
+  storage, merged without deleting) and remembers the link; reopening the set
+  loads images straight from the server and the localization import dialog
+  prefills the image root.
+- **OBB boxes may extend outside the image**: rotated boxes are no longer
+  forced inside while annotating (center and visible keypoints stay inside);
+  exported training labels are clipped to the image instead — OBB labels
+  become the clipped polygon's minimum-area rectangle and pose/detection
+  bounding boxes use the clipped AABB.
+
 New since the 2026-11-19 update package:
 
 - **Resume training** (Jobs page): a `failed` / `stopped` job of a framework

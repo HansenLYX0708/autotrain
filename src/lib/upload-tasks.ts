@@ -12,9 +12,13 @@ import path from 'path'
 import { db } from './db'
 import { isInside } from './safe-path'
 
-export const UPLOAD_FORMATS = ['COCO', 'labelme'] as const
+export const UPLOAD_FORMATS = ['COCO', 'labelme', 'annotation'] as const
 export type UploadFormat = (typeof UPLOAD_FORMATS)[number]
 export type UploadSource = 'browser' | 'server'
+
+/** Prisma `where` fragment scoping task queries: admins see everything, users only their own. */
+export const taskScope = (auth: { userId: string; role: string }) =>
+  auth.role === 'admin' ? {} : { userId: auth.userId }
 
 /** Temp chunk root for a browser upload session. */
 export const uploadTempDir = (userDatabasePath: string, username: string, uploadId: string) =>
@@ -75,7 +79,7 @@ export async function validateUploadRequest(
     return { ok: false, response: { error: 'Dataset name and format are required', status: 400 } }
   }
   if (!UPLOAD_FORMATS.includes(format as UploadFormat)) {
-    return { ok: false, response: { error: 'Invalid format. Must be COCO or labelme', status: 400 } }
+    return { ok: false, response: { error: 'Invalid format. Must be COCO, labelme or annotation', status: 400 } }
   }
   if (!/^[a-zA-Z0-9_-]+$/.test(datasetName)) {
     return { ok: false, response: { error: 'Dataset name can only contain letters, numbers, underscores and hyphens', status: 400 } }
