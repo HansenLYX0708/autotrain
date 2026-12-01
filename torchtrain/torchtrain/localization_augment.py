@@ -3,8 +3,11 @@
 Only the train split is augmented: each train image gets N rotated copies named
 ``<stem>__rot<copy index>_<signed angle, 2 decimals><ext>`` that inherit the source image's
 group and split. A project.json snapshot in the annotation schema is written
-with the rotated (and cropped) boxes, then the existing ``prepare`` path
-produces the YOLO task folder — the result is indistinguishable from an import.
+with the rotated boxes — a box the crop cuts becomes the smallest
+same-orientation rectangle enclosing its visible part, whose corners may lie
+outside the image (``box_mode="enclose"``, unlike the online transform which
+shrinks in-bounds) — then the existing ``prepare`` path produces the YOLO task
+folder — the result is indistinguishable from an import.
 """
 import json
 import math
@@ -59,10 +62,12 @@ def rotate_augment(source, save_dir, task, degrees, copies, seed):
     stage = Path(tempfile.mkdtemp(prefix=".rotate-stage-", dir=str(target.parent)))
     report = {
         "source": str(source), "task": task, "degrees": degrees, "copies": copies, "seed": seed,
+        "boxMode": "enclose",
         "images": [], "totals": {"copies": 0, "skippedEmpty": 0, "kept": 0, "shrunk": 0, "dropped": 0},
     }
     try:
         new_images = []
+        rotated_names = set()
         for image in project["images"]:
             entry = manifest.get(image["name"])
             if entry is None:
@@ -85,7 +90,8 @@ def rotate_augment(source, save_dir, task, degrees, copies, seed):
             parent = "" if parent == "." else parent + "/"
             for index in range(copies):
                 angle = float(rng.uniform(-degrees, degrees))
-                out_img, out_segments, keep, stats = rotate_image_inscribed(original, segments, math.radians(angle))
+                out_img, out_segments, keep, stats = rotate_image_inscribed(
+                    original, segments, math.radians(angle), box_mode="enclose")
                 if not any(keep):
                     # Rotated copy has no labels left; skip it rather than
                     # shipping an unlabeled image in the augmented dataset.
@@ -116,6 +122,7 @@ def rotate_augment(source, save_dir, task, degrees, copies, seed):
                 copy_record = dict(image)
                 copy_record.update({"name": new_name, "objects": objects})
                 new_images.append(copy_record)
+                rotated_names.add(new_name)
                 for key in ("kept", "shrunk", "dropped"):
                     report["totals"][key] += stats[key]
                 report["totals"]["copies"] += 1
@@ -128,7 +135,7 @@ def rotate_augment(source, save_dir, task, degrees, copies, seed):
         snapshot["images"] = new_images
         project_file = stage / "project.json"
         project_file.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
-        prepare(str(project_file), str(images_root), str(target), task)
+        prepare(str(project_file), str(images_root), str(target), task, unclipped_images=rotated_names)
         (target / "augment-report.json").write_text(
             json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         return target

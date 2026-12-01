@@ -13,10 +13,14 @@ export async function GET(request: NextRequest) {
     const { userId, role } = auth;
 
     const { searchParams } = new URL(request.url);
-    const page = parseInt(searchParams.get("page") || "1");
-    const limit = parseInt(searchParams.get("limit") || "20");
-    const skip = (page - 1) * limit;
+    const pageParam = searchParams.get("page");
+    // `pageSize` is an alias of `limit`; either one switches on pagination.
+    const limitParam = searchParams.get("limit") ?? searchParams.get("pageSize");
+    const q = searchParams.get("q")?.trim() || "";
     const projectId = searchParams.get("projectId");
+    // With no paging params the full list is returned — pages that fetch this
+    // route for dropdowns rely on getting every row.
+    const paginated = pageParam !== null || limitParam !== null;
 
     // Build where clause with user filter
     const userFilter = buildUserFilter(userId, role, 'userId');
@@ -25,36 +29,47 @@ export async function GET(request: NextRequest) {
     if (projectId) {
       where.projectId = projectId;
     }
+    if (q) {
+      where.name = { contains: q };
+    }
+
+    const limit = Math.max(1, Math.min(100, parseInt(limitParam ?? "", 10) || 10));
+    const page = Math.max(1, parseInt(pageParam ?? "", 10) || 1);
+
+    const include = {
+      project: {
+        select: {
+          id: true,
+          name: true,
+          framework: true,
+        },
+      },
+      _count: {
+        select: { trainingJobs: true },
+      },
+    } as const;
+    const orderBy = { createdAt: "desc" as const };
 
     const [configs, total] = await Promise.all([
       db.trainingConfig.findMany({
         where,
-        skip,
-        take: limit,
-        orderBy: { createdAt: "desc" },
-        include: {
-          project: {
-            select: {
-              id: true,
-              name: true,
-              framework: true,
-            },
-          },
-          _count: {
-            select: { trainingJobs: true },
-          },
-        },
+        orderBy,
+        include,
+        ...(paginated ? { skip: (page - 1) * limit, take: limit } : {}),
       }),
       db.trainingConfig.count({ where }),
     ]);
 
     return NextResponse.json({
       data: configs,
+      total,
+      page: paginated ? page : 1,
+      pageSize: paginated ? limit : configs.length,
       pagination: {
-        page,
-        limit,
+        page: paginated ? page : 1,
+        limit: paginated ? limit : configs.length,
         total,
-        totalPages: Math.ceil(total / limit),
+        totalPages: paginated ? Math.ceil(total / limit) : 1,
       },
     });
   } catch (error) {

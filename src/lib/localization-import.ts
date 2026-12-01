@@ -115,6 +115,9 @@ export async function importLocalizationDataset(userId: string, options: Localiz
   if (stored.meta.status === 'archived') {
     throw new Error('Annotation set is archived; reactivate it on the Annotation page first.')
   }
+  if (stored.project.format !== 'autotrain-localization') {
+    throw new Error('This is a segmentation set; use Import segmentation annotations instead.')
+  }
   const raw = stored.raw
   const sourceRevision = createHash('sha256').update(raw).digest('hex')
   const selected = selectLocalizationData(stored.project, options)

@@ -1,11 +1,13 @@
 'use client'
 
 import { LocalizationImportDialog } from '@/components/localization-import-dialog'
+import { SegmentationImportDialog } from '@/components/segmentation-import-dialog'
 import { MergeDatasetsDialog } from '@/components/merge-datasets-dialog'
 import { RotateAugmentDialog } from '@/components/rotate-augment-dialog'
+import { ListPagination } from '@/components/list-pagination'
 
 import { useEffect, useState, useRef } from 'react'
-import { frameworkMeta, isAnomaly, isSegmentation } from '@/lib/frameworks'
+import { frameworkMeta, isAnomaly, isDetection, isSegmentation } from '@/lib/frameworks'
 
 /** Dataset layouts the importer understands; mirrors `FrameworkMeta.datasetFormat`. */
 type DatasetFormat = 'COCO' | 'PaddleSeg' | 'AnomalyFolder'
@@ -202,7 +204,10 @@ export function DatasetsPage() {
   const [datasets, setDatasets] = useState<Dataset[]>([])
   const [projects, setProjects] = useState<Project[]>([])
   const [loading, setLoading] = useState(true)
+  const [searchInput, setSearchInput] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
+  const [page, setPage] = useState(1)
+  const [total, setTotal] = useState(0)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [labelmeDialogOpen, setLabelmeDialogOpen] = useState(false)
   const [converting, setConverting] = useState(false)
@@ -287,8 +292,30 @@ export function DatasetsPage() {
   // Whether the dataset currently selected for stats/preview is PaddleSeg.
   const isSegSelected = isSegmentation(selectedDataset?.project?.framework)
 
+  // The Dataset Analysis page only covers COCO detection datasets.
+  const canAnalyzeSelected = user?.role === 'admin' && selectedDataset
+    ? (selectedDataset.format || frameworkMeta(selectedDataset.project?.framework).datasetFormat) === 'COCO'
+      && isDetection(selectedDataset.project?.framework)
+    : false
+
+  const PAGE_SIZE = 10
+
+  // Debounce the search input ~300 ms before it hits the server.
+  useEffect(() => {
+    const timer = setTimeout(() => setSearchQuery(searchInput.trim()), 300)
+    return () => clearTimeout(timer)
+  }, [searchInput])
+
+  // A new query or project filter always starts on page 1.
+  useEffect(() => {
+    setPage(1)
+  }, [searchQuery, filterProjectId])
+
   useEffect(() => {
     fetchDatasets()
+  }, [page, searchQuery, filterProjectId])
+
+  useEffect(() => {
     fetchProjects()
   }, [])
 
@@ -320,12 +347,24 @@ export function DatasetsPage() {
 
   const fetchDatasets = async () => {
     try {
-      const response = await fetch('/api/datasets')
+      const params = new URLSearchParams()
+      if (filterProjectId !== '__all__') params.set('projectId', filterProjectId)
+      if (searchQuery) params.set('q', searchQuery)
+      params.set('page', String(page))
+      params.set('pageSize', String(PAGE_SIZE))
+      const response = await fetch(`/api/datasets?${params}`)
       if (response.ok) {
         const data = await response.json()
         const rows: Dataset[] = data.data || data
         setDatasets(rows)
-        setSelectedDataset(prev => prev ? rows.find(row => row.id === prev.id) || null : null)
+        setTotal(data.total ?? rows.length)
+        // If the current page no longer exists (deletes/shrinking results), step back.
+        const pageSize = data.pageSize || PAGE_SIZE
+        const lastPage = Math.max(1, Math.ceil((data.total ?? rows.length) / pageSize))
+        if (page > lastPage) setPage(lastPage)
+        // The detail pane keeps its selection across page changes; refresh it
+        // when the row is on the current page so edits are reflected.
+        setSelectedDataset(prev => prev ? rows.find(row => row.id === prev.id) || prev : null)
       }
     } catch (error) {
       console.error('Failed to fetch datasets:', error)
@@ -944,11 +983,9 @@ export function DatasetsPage() {
     setConfirmOverwriteMessage('')
   }
 
-  const filteredDatasets = datasets.filter(dataset => {
-    const matchesSearch = dataset.name.toLowerCase().includes(searchQuery.toLowerCase())
-    const matchesProject = filterProjectId === '__all__' || dataset.projectId === filterProjectId
-    return matchesSearch && matchesProject
-  })
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  const rangeStart = datasets.length === 0 ? 0 : (page - 1) * PAGE_SIZE + 1
+  const rangeEnd = (page - 1) * PAGE_SIZE + datasets.length
 
   const fetchSamples = async (categoryId?: string) => {
     if (!selectedDataset) return
@@ -1018,6 +1055,7 @@ export function DatasetsPage() {
 
   const resetFilter = () => {
     setFilterProjectId('__all__')
+    setSearchInput('')
     setSearchQuery('')
   }
 
@@ -1035,8 +1073,9 @@ export function DatasetsPage() {
         </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
             <LocalizationImportDialog onImported={() => { fetchDatasets(); fetchProjects() }} />
-            <MergeDatasetsDialog datasets={datasets} onMerged={() => { fetchDatasets() }} />
-            <RotateAugmentDialog datasets={datasets} onCreated={() => { fetchDatasets() }} />
+            <SegmentationImportDialog onImported={() => { fetchDatasets(); fetchProjects() }} />
+            <MergeDatasetsDialog onMerged={() => { fetchDatasets() }} />
+            <RotateAugmentDialog onCreated={() => { fetchDatasets() }} />
           <Dialog open={mergeDialogOpen} onOpenChange={(open) => {
             setMergeDialogOpen(open)
             setMergePreview(null)
@@ -2081,8 +2120,8 @@ export function DatasetsPage() {
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
                   <Input
                     placeholder="Search datasets..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
                     className="pl-9"
                   />
                 </div>
@@ -2091,6 +2130,11 @@ export function DatasetsPage() {
                     <X className="w-4 h-4 mr-1" />
                     Clear
                   </Button>
+                )}
+                {!loading && (
+                  <p className="text-sm text-muted-foreground ml-auto">
+                    {`Showing ${rangeStart}–${rangeEnd} of ${total}`}
+                  </p>
                 )}
               </div>
             </CardContent>
@@ -2106,7 +2150,7 @@ export function DatasetsPage() {
                 </Card>
               ))}
             </div>
-          ) : filteredDatasets.length === 0 ? (
+          ) : datasets.length === 0 ? (
             <Card>
               <CardContent className="flex flex-col items-center justify-center py-12">
                 <Database className="w-12 h-12 text-muted-foreground mb-4" />
@@ -2118,7 +2162,7 @@ export function DatasetsPage() {
             </Card>
           ) : (
             <div className="space-y-3">
-              {filteredDatasets.map((dataset) => (
+              {datasets.map((dataset) => (
                 <Card
                   key={dataset.id}
                   className={`cursor-pointer transition-all hover:shadow-md ${
@@ -2189,6 +2233,7 @@ export function DatasetsPage() {
               ))}
             </div>
           )}
+          {!loading && <ListPagination page={page} pageCount={pageCount} onPageChange={setPage} />}
         </div>
 
         {/* Dataset Statistics */}
@@ -2202,6 +2247,19 @@ export function DatasetsPage() {
               <CardDescription>
                 {selectedDataset ? selectedDataset.name : 'Select a dataset to view statistics'}
               </CardDescription>
+              {canAnalyzeSelected && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="mt-2 w-fit"
+                  onClick={() => {
+                    sessionStorage.setItem('autotrain:analysisDatasetId', selectedDataset!.id)
+                    window.dispatchEvent(new CustomEvent('autotrain:navigate', { detail: 'analysis' }))
+                  }}
+                >
+                  <BarChart3 className="w-4 h-4 mr-1.5" /> Analyze
+                </Button>
+              )}
             </CardHeader>
             <CardContent>
               {selectedDataset ? (

@@ -13,8 +13,7 @@ import {
   CheckCircle2,
   Settings,
   ChevronLeft,
-  ChevronRight,
-  Bot
+  ChevronRight
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useState } from 'react'
@@ -81,9 +80,7 @@ export function AppSidebar() {
         {/* Logo */}
         <div className="flex items-center h-16 px-4 border-b border-border">
           <Link href="/" className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center">
-              <Bot className="w-5 h-5 text-white" />
-            </div>
+            <img src="/logo.png" alt="HawkeyePlus" className="w-8 h-8 rounded-lg flex-shrink-0" />
             {!collapsed && (
               <span className="font-semibold text-lg">HawkeyePlus</span>
             )}

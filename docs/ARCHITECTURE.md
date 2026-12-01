@@ -6,6 +6,7 @@
 - 接口清单见 [API_REFERENCE.md](API_REFERENCE.md)
 - 表结构见 [DATA_MODEL.md](DATA_MODEL.md)
 - 开发时的坑与验证流程见 [../AGENTS.md](../AGENTS.md)
+- Checkpoint 分析和权重干预见 [CHECKPOINT_ANALYSIS.md](CHECKPOINT_ANALYSIS.md)：管理员 API → 独立 Python 进程 → 原生 COCO 验证器，报告/候选保存到用户存储根目录，不新增数据库模型。Dataset Analysis 与 Threshold Tuning 同样要求管理员，导航、分析接口、分析任务和报告入口均检查权限。
 
 ---
 
@@ -330,6 +331,7 @@ Buffer chunk
 - 结果图片扫描会**递归一层**：分割的 `predict.py` 写进 `added_prediction/` 和 `pseudo_color_prediction/` 子目录，平铺扫描会一张都找不到（曾经就是这样，页面显示「成功但 0 张图」）。`_input_staging` 目录会被跳过。
 - 异常检测评估行按 `key: value` 通配解析（anomalib 的 `Evaluator` 可以挂任意指标），推理结果额外读 `scores.json`；该文件缺失或损坏时返回 null，不会把一次成功的推理判成失败。
 - `ValidationJob` **没有** `errorMessage` 列，失败原因写进 `outputLog`。
+- `type: 'analysis'`（PaddleDetection 专属）跑 `tools/eval.py --output_eval <dir>`：COCO metric 会额外写 `<dir>/bbox.json`，进程退出后与 eval anno json 合并为 `analysis.json` 快照（`src/lib/det-analysis.ts`）。纯函数引擎 `src/lib/det-tuning.ts` 在浏览器里做逐类阈值/面积/NMS 统计——MultiClassNMS 是逐类贪心 NMS，与贪心匹配、score 阈值三者可交换，因此匹配只做一次，改阈值只是 O(n) 扫描。报告保存在 `resultJson.reports`，不影响部署。
 
 `POST /api/checkpoints/export` 负责导出（TensorRT / ONNX / TorchScript 方向），已改为 argv 数组调用；`GET /api/checkpoints/export` 下载产物。
 

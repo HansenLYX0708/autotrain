@@ -180,19 +180,25 @@ def validate(project, pose=True):
     return counts
 
 
-def label_line(obj, image, labels, keypoint_names, task):
-    """YOLO uses normalized coordinates; OBB corners retain cyclic ordering."""
+def label_line(obj, image, labels, keypoint_names, task, clip=True):
+    """YOLO uses normalized coordinates; OBB corners retain cyclic ordering.
+
+    With clip=False (offline rotate-augment's enclosed boxes) OBB corners are
+    written unclipped and unclamped, keeping the original corner order; values
+    may lie outside [0, 1]. Pose output is unaffected by `clip`.
+    """
     polygon = corners(obj)
     w, h = image["width"], image["height"]
     # Clamp only floating-point epsilon after the full geometric validation.
     norm = lambda v, size: min(1.0, max(0.0, v / size))
     if task == "obb":
-        if not all(in_image(x, y, image) for x, y in polygon):
+        if clip and not all(in_image(x, y, image) for x, y in polygon):
             # Partly outside the image: clip, then emit the minimum-area
             # enclosing rectangle of what remains. Boxes fully inside keep
             # their original corner order byte-for-byte.
             polygon = min_area_rect(clip_polygon(polygon, w, h))
-        values = [v for x, y in polygon for v in (norm(x, w), norm(y, h))]
+        values = [v for x, y in polygon for v in (norm(x, w), norm(y, h))] if clip \
+            else [v for x, y in polygon for v in (x / w, y / h)]
     else:
         polygon = clip_polygon(polygon, w, h) if not all(in_image(x, y, image) for x, y in polygon) else polygon
         xs, ys = [p[0] for p in polygon], [p[1] for p in polygon]
@@ -208,7 +214,9 @@ def json_write(filename, value):
     Path(filename).write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def prepare(project_file, images_root, output, task="both"):
+def prepare(project_file, images_root, output, task="both", unclipped_images=frozenset()):
+    """`unclipped_images`: image names whose OBB labels are written without
+    clipping (offline rotate-augment copies with enclosed, partly-off-image boxes)."""
     from PIL import Image
 
     project = read_project(project_file)
@@ -274,7 +282,8 @@ def prepare(project_file, images_root, output, task="both"):
             })
             for image, source, filename, _ in prepared:
                 shutil.copy2(str(source), str(base / "images" / image["split"] / filename))
-                lines = [label_line(o, image, project["labels"], project["keypointNames"], task_name) for o in image["objects"]]
+                clip = image["name"] not in unclipped_images
+                lines = [label_line(o, image, project["labels"], project["keypointNames"], task_name, clip=clip) for o in image["objects"]]
                 (base / "labels" / image["split"] / (Path(filename).stem + ".txt")).write_text(
                     "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8"
                 )

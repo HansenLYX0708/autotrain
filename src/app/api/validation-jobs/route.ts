@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { requireAuth, buildUserFilter } from '@/lib/auth';
+import { requireAuth, requireAdmin, buildUserFilter } from '@/lib/auth';
 import { defaultInferOutputDir, frameworkMeta, getWorkDir, isAnomaly, isSegmentation, isLocalization, resolvePythonPath } from '@/lib/frameworks';
-import { buildEvalCommand, buildInferCommand } from '@/lib/job-commands';
+import { buildAnalysisCommand, buildEvalCommand, buildInferCommand } from '@/lib/job-commands';
+import { buildAnalysisSnapshot, categoriesMatch, categorySignature, extractPaddleDetEffectiveParams, isAbsolutePath, type CocoGtJson } from '@/lib/det-analysis';
+import { readTopLevel } from '@/lib/yaml-merge';
 import { NUMERIC_TOKEN, parseNumericToken } from '@/lib/log-parsers';
 import { spawn, exec } from 'child_process';
-import { existsSync, readdirSync, readFileSync, statSync, mkdirSync } from 'fs';
+import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'fs';
 import { join, basename, extname, dirname } from 'path';
 import { promisify } from 'util';
 
@@ -237,6 +239,10 @@ export async function GET(request: NextRequest) {
     const projectId = searchParams.get('projectId');
     const status = searchParams.get('status');
     const type = searchParams.get('type');
+    if (type === 'analysis') {
+      const admin = await requireAdmin(request);
+      if (admin instanceof NextResponse) return admin;
+    }
 
     // Build where clause with user filter
     const userFilter = buildUserFilter(userId, role, 'userId');
@@ -250,6 +256,8 @@ export async function GET(request: NextRequest) {
     }
     if (type) {
       where.type = type;
+    } else if (role !== 'admin') {
+      where.type = { not: 'analysis' };
     }
 
     const validationJobs = await db.validationJob.findMany({
@@ -292,6 +300,10 @@ export async function POST(request: NextRequest) {
     const { userId, role } = auth;
     
     const body = await request.json();
+    if (body.type === 'analysis') {
+      const admin = await requireAdmin(request);
+      if (admin instanceof NextResponse) return admin;
+    }
 
     // Validate required fields
     if (!body.projectId) {
@@ -309,7 +321,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Validate type
-    const validTypes = ['eval', 'infer'];
+    const validTypes = ['eval', 'infer', 'analysis'];
     if (body.type && !validTypes.includes(body.type)) {
       return NextResponse.json(
         { success: false, error: `Invalid type. Must be one of: ${validTypes.join(', ')}` },
@@ -342,6 +354,74 @@ export async function POST(request: NextRequest) {
 
     // Get Python path based on the training job's GPU + this project's framework
     const { pythonPath, gpuId } = await getExecutionForJob(body.trainingJobId, framework);
+
+    // ---- Threshold-analysis job (PaddleDetection only) ---------------------
+    // Everything the run + the post-run snapshot builder needs, validated up
+    // front so a bad request 400s instead of creating a doomed job. The actual
+    // output dir depends on the new job id, so the command is built after
+    // db.validationJob.create below.
+    let analysisCtx: {
+      annoAbs: string;
+      imageRoot: string;
+      saveDirAbs: string | null;
+      override?: { datasetDir: string; annoPath: string; imageDir: string };
+    } | null = null;
+    if (body.type === 'analysis') {
+      const bad = (msg: string) =>
+        NextResponse.json({ success: false, error: msg }, { status: 400 });
+      if (framework !== 'PaddleDetection') {
+        return bad('Threshold analysis is only supported for PaddleDetection projects');
+      }
+      const configPath = body.configPath || '';
+      if (!configPath || !existsSync(configPath)) {
+        return bad('configPath is required and must point to the merged job config');
+      }
+      const effective = extractPaddleDetEffectiveParams(readFileSync(configPath, 'utf-8'));
+      // Only the COCO metric writes bbox.json under --output_eval; a VOC
+      // metric would produce no detections file at all.
+      if ((effective.metric || '').toUpperCase() !== 'COCO') {
+        return bad('Analysis requires `metric: COCO` in the merged config (only COCO eval writes bbox.json)');
+      }
+      const ds = effective.evalDataset;
+      if (!ds?.datasetDir || !ds.annoPath || !ds.imageDir) {
+        return bad('Merged config has no EvalDataset (dataset_dir/anno_path/image_dir)');
+      }
+      const hasAnno = Boolean(body.analysisAnnoPath);
+      const hasImages = Boolean(body.analysisImageDir);
+      if (hasAnno !== hasImages) {
+        return bad('analysisAnnoPath and analysisImageDir must be given together');
+      }
+      const dsDir = isAbsolutePath(ds.datasetDir) ? ds.datasetDir : join(workDir!, ds.datasetDir);
+      let annoAbs = isAbsolutePath(ds.annoPath) ? ds.annoPath : join(dsDir, ds.annoPath);
+      let imageRoot = isAbsolutePath(ds.imageDir) ? ds.imageDir : join(dsDir, ds.imageDir);
+      let override: { datasetDir: string; annoPath: string; imageDir: string } | undefined;
+      if (hasAnno) {
+        if (!existsSync(body.analysisAnnoPath)) return bad(`analysisAnnoPath not found: ${body.analysisAnnoPath}`);
+        if (!existsSync(body.analysisImageDir)) return bad(`analysisImageDir not found: ${body.analysisImageDir}`);
+        // The override json's categories must match the training eval anno in
+        // id+name order, or category_id silently misaligns with num_classes.
+        try {
+          const trainCats = categorySignature(JSON.parse(readFileSync(annoAbs, 'utf-8')) as CocoGtJson);
+          const overCats = categorySignature(JSON.parse(readFileSync(body.analysisAnnoPath, 'utf-8')) as CocoGtJson);
+          if (!categoriesMatch(trainCats, overCats)) {
+            return bad('Override annotation categories do not match the training eval dataset (id+name order must be identical)');
+          }
+        } catch (e) {
+          return bad(`Failed to read annotation json: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        annoAbs = body.analysisAnnoPath;
+        imageRoot = body.analysisImageDir;
+        override = { datasetDir: dirname(annoAbs), annoPath: basename(annoAbs), imageDir: imageRoot };
+      } else if (!existsSync(annoAbs)) {
+        return bad(`Eval annotation file not found: ${annoAbs}`);
+      }
+      const saveDir = (body.saveDir as string | undefined) ??
+        readTopLevel<string>(readFileSync(configPath, 'utf-8'), 'save_dir');
+      const saveDirAbs = saveDir
+        ? (isAbsolutePath(saveDir) ? saveDir : (workDir ? join(workDir, saveDir) : null))
+        : null;
+      analysisCtx = { annoAbs, imageRoot, saveDirAbs, override };
+    }
 
     // Commands always come from server-side builders; client command text is ignored.
     // The strings come from `@/lib/job-commands`, the same module the UI preview
@@ -378,7 +458,7 @@ export async function POST(request: NextRequest) {
         type: body.type || 'eval',
         configPath: body.configPath || null,
         weightsPath: body.weightsPath || null,
-        datasetPath: body.datasetPath || null,
+        datasetPath: body.datasetPath || (body.type === 'analysis' ? analysisCtx?.annoAbs ?? null : null),
         inferInputPath: body.inferInputPath || null,
         inferOutputPath: body.inferOutputPath || null,
         status: 'pending',
@@ -395,6 +475,35 @@ export async function POST(request: NextRequest) {
         },
       },
     });
+
+    // Analysis jobs get their command + output dir here (the dir name carries
+    // the new job id). The snapshot builder re-reads the sidecar file at
+    // close time to recover annoPath/imageRoot without new DB columns.
+    let analysisOpts: { outputEvalDir: string; override?: { datasetDir: string; annoPath: string; imageDir: string } } | null = null;
+    if (body.type === 'analysis' && analysisCtx) {
+      const outDir = analysisCtx.saveDirAbs
+        ? join(analysisCtx.saveDirAbs, 'analysis', validationJob.id)
+        : join(workDir!, 'output', 'analysis', validationJob.id);
+      mkdirSync(outDir, { recursive: true });
+      command = buildAnalysisCommand({
+        framework,
+        configPath: body.configPath || '',
+        weightsPath: body.weightsPath || '',
+        outputEvalDir: outDir,
+        evalDatasetOverride: analysisCtx.override,
+        python: pythonPath,
+      });
+      analysisOpts = { outputEvalDir: outDir, override: analysisCtx.override };
+      writeFileSync(
+        join(outDir, 'analysis-request.json'),
+        JSON.stringify({ annoPath: analysisCtx.annoAbs, imageRoot: analysisCtx.imageRoot }),
+        'utf-8',
+      );
+      await db.validationJob.update({
+        where: { id: validationJob.id },
+        data: { command, resultPath: outDir },
+      });
+    }
 
     // If runImmediately is true, start the validation
     if (body.runImmediately && workDir && command) {
@@ -449,7 +558,8 @@ export async function POST(request: NextRequest) {
         effectiveInferInput,
         body.inferOutputPath,
         framework,
-        gpuId
+        gpuId,
+        analysisOpts ?? undefined
       );
     }
 
@@ -480,7 +590,8 @@ function startValidationProcess(
   inferInputPath?: string,
   inferOutputPath?: string,
   framework: string = 'PaddleDetection',
-  gpuId: string = '0'
+  gpuId: string = '0',
+  analysisOpts?: { outputEvalDir: string; override?: { datasetDir: string; annoPath: string; imageDir: string } }
 ) {
   console.log(`\n========== VALIDATION PROCESS START ==========`);
   console.log(`[Validation ${jobId}] Type: ${type}`);
@@ -523,6 +634,25 @@ function startValidationProcess(
     }
   } else if (type === 'eval') {
     args = [meta.scripts.eval, '-c', configPath || '', '-o', `weights=${weightsPath || ''}`];
+  } else if (type === 'analysis') {
+    // Mirrors buildAnalysisCommand in @/lib/job-commands. `-o` is nargs='*'
+    // in ppdet's cli.py, so all key=value pairs go after one flag and
+    // `--output_eval` (a recognised option) terminates the list.
+    const opts = [`weights=${weightsPath || ''}`, 'EvalDataset.allow_empty=true'];
+    if (analysisOpts?.override?.datasetDir) {
+      opts.push(`EvalDataset.dataset_dir=${analysisOpts.override.datasetDir.replace(/\\/g, '/')}`);
+    }
+    if (analysisOpts?.override?.annoPath) {
+      opts.push(`EvalDataset.anno_path=${analysisOpts.override.annoPath.replace(/\\/g, '/')}`);
+    }
+    if (analysisOpts?.override?.imageDir) {
+      opts.push(`EvalDataset.image_dir=${analysisOpts.override.imageDir.replace(/\\/g, '/')}`);
+    }
+    args = [
+      meta.scripts.eval, '-c', configPath || '',
+      '-o', ...opts,
+      '--output_eval', analysisOpts?.outputEvalDir || 'output/analysis',
+    ];
   } else if (type === 'infer') {
     // PaddleDetection distinguishes a single image from a directory by flag name.
     const inputParam = inferInputPath && isImageFile(inferInputPath) ? '--infer_img' : '--infer_dir';
@@ -574,11 +704,13 @@ function startValidationProcess(
     runningProcesses.delete(jobId);
 
     const fullOutput = outputCollector.join('\n');
-    const status = code === 0 ? 'completed' : 'failed';
+    let status = code === 0 ? 'completed' : 'failed';
 
     // Parse results based on type
     let resultJson: string | null = null;
     let resultPath: string | null = null;
+    // Extra text appended to outputLog (e.g. a post-run snapshot failure).
+    let logSuffix = '';
 
     if (type === 'eval' && status === 'completed' && isLocalization(framework)) {
       const result = fullOutput.split(/\r?\n/).findLast(line => line.startsWith('AUTOTRAIN_RESULT '));
@@ -636,7 +768,7 @@ function startValidationProcess(
           ? classArrays[1].trim().split(/\s+/).map((tok) => parseNumericToken(tok).value)
           : undefined,
       });
-    } else if (type === 'eval' && status === 'completed') {
+    } else if ((type === 'eval' || type === 'analysis') && status === 'completed') {
       // Parse sample count from eval output
       const samplesMatch = fullOutput.match(/Load\s*\[(\d+)\s+samples\s+valid/);
       const samplesCount = samplesMatch ? parseInt(samplesMatch[1], 10) : null;
@@ -766,13 +898,72 @@ function startValidationProcess(
       }
     }
 
+    // Threshold-analysis snapshot: the eval run left `bbox.json` (COCO
+    // detections) under --output_eval; combine it with the eval anno json
+    // into `analysis.json`. A snapshot failure fails the job — without it the
+    // tuning page has nothing to load.
+    if (type === 'analysis' && status === 'completed') {
+      try {
+        const vJob = await db.validationJob.findUnique({ where: { id: jobId } });
+        const outDir = vJob?.resultPath || analysisOpts?.outputEvalDir || '';
+        const sidecar = existsSync(join(outDir, 'analysis-request.json'))
+          ? JSON.parse(readFileSync(join(outDir, 'analysis-request.json'), 'utf-8'))
+          : {};
+        const annoPath = sidecar.annoPath || vJob?.datasetPath || '';
+        const gtJson = JSON.parse(readFileSync(annoPath, 'utf-8')) as CocoGtJson;
+        const bboxPath = join(outDir, 'bbox.json');
+        // Missing bbox.json with exit 0 + COCO metric = zero detections.
+        const bboxJson = existsSync(bboxPath)
+          ? JSON.parse(readFileSync(bboxPath, 'utf-8'))
+          : [];
+        const effective = vJob?.configPath && existsSync(vJob.configPath)
+          ? extractPaddleDetEffectiveParams(readFileSync(vJob.configPath, 'utf-8'))
+          : extractPaddleDetEffectiveParams(null);
+        const snapshot = buildAnalysisSnapshot({
+          gtJson,
+          bboxJson,
+          imageRoot: sidecar.imageRoot || '',
+          effective,
+          meta: {
+            configPath: vJob?.configPath,
+            weightsPath: vJob?.weightsPath,
+            annoPath,
+            imageDir: sidecar.imageRoot,
+          },
+        });
+        const analysisPath = join(outDir, 'analysis.json');
+        writeFileSync(analysisPath, JSON.stringify(snapshot), 'utf-8');
+
+        const ngIds = new Set(snapshot.gts.filter((g) => g[6] !== 1).map((g) => g[0]));
+        resultPath = outDir;
+        resultJson = JSON.stringify({
+          taskKind: 'det-analysis',
+          analysisPath,
+          imageCount: snapshot.images.length,
+          okImageCount: snapshot.images.length - ngIds.size,
+          ngImageCount: ngIds.size,
+          gtCount: snapshot.gts.length,
+          detCount: snapshot.dets.length,
+          categoryCount: snapshot.categories.length,
+          effective,
+          coco: resultJson ? JSON.parse(resultJson) : null,
+          reports: [],
+        });
+      } catch (e) {
+        console.error(`[Validation ${jobId}] analysis snapshot failed:`, e);
+        status = 'failed';
+        resultJson = null;
+        logSuffix = `\nAnalysis snapshot failed: ${e instanceof Error ? e.message : String(e)}`;
+      }
+    }
+
     try {
       await db.validationJob.update({
         where: { id: jobId },
         data: {
           status,
           completedAt: new Date(),
-          outputLog: fullOutput.slice(-10000),
+          outputLog: (fullOutput + logSuffix).slice(-10000),
           resultJson,
           resultPath,
         },

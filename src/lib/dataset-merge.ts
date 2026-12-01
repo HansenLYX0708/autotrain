@@ -89,7 +89,7 @@ async function readJson<T>(file: string): Promise<T> {
   return JSON.parse(await fs.readFile(file, 'utf-8'))
 }
 
-function cocoClassStats(doc: CocoDoc) {
+export function cocoClassStats(doc: CocoDoc) {
   const counts = new Map<number, number>()
   const imageIds = new Map<number, Set<number>>()
   for (const ann of doc.annotations) {

@@ -47,6 +47,7 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from '@/hooks/use-toast'
+import { ListPagination } from '@/components/list-pagination'
 import { ConfigYamlPane, yamlSyntaxError } from '@/components/config-yaml-pane'
 import { DefaultConfigPicker } from '@/components/default-config-picker'
 import {
@@ -124,7 +125,10 @@ export function TrainingPage() {
   const [configs, setConfigs] = useState<TrainingConfig[]>([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [searchInput, setSearchInput] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
+  const [page, setPage] = useState(1)
+  const [total, setTotal] = useState(0)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [importDialogOpen, setImportDialogOpen] = useState(false)
   const [importing, setImporting] = useState(false)
@@ -150,9 +154,25 @@ export function TrainingPage() {
     customYaml: '',
   })
 
+  const PAGE_SIZE = 10
+
+  // Debounce the search input ~300 ms before it hits the server.
+  useEffect(() => {
+    const timer = setTimeout(() => setSearchQuery(searchInput.trim()), 300)
+    return () => clearTimeout(timer)
+  }, [searchInput])
+
+  // A new query or project filter always starts on page 1.
+  useEffect(() => {
+    setPage(1)
+  }, [searchQuery, filterProjectId])
+
+  useEffect(() => {
+    fetchConfigs()
+  }, [page, searchQuery, filterProjectId])
+
   useEffect(() => {
     fetchProjects()
-    fetchConfigs()
   }, [])
 
   const fetchProjects = async () => {
@@ -167,17 +187,28 @@ export function TrainingPage() {
     }
   }
 
-  const fetchConfigs = async (projectId?: string) => {
+  const fetchConfigs = async () => {
     try {
       const params = new URLSearchParams()
-      if (projectId && projectId !== '__all__') {
-        params.append('projectId', projectId)
+      if (filterProjectId !== '__all__') {
+        params.append('projectId', filterProjectId)
       }
-      const url = `/api/training-configs${params.toString() ? `?${params.toString()}` : ''}`
-      const response = await fetch(url)
+      if (searchQuery) params.append('q', searchQuery)
+      params.append('page', String(page))
+      params.append('pageSize', String(PAGE_SIZE))
+      const response = await fetch(`/api/training-configs?${params}`)
       if (response.ok) {
         const data = await response.json()
-        setConfigs(Array.isArray(data.data) ? data.data : [])
+        const rows: TrainingConfig[] = Array.isArray(data.data) ? data.data : []
+        setConfigs(rows)
+        setTotal(data.total ?? data.pagination?.total ?? rows.length)
+        // If the current page no longer exists (deletes/shrinking results), step back.
+        const limit = data.pagination?.limit || PAGE_SIZE
+        const lastPage = Math.max(1, Math.ceil((data.pagination?.total ?? rows.length) / limit))
+        if (page > lastPage) setPage(lastPage)
+        // The detail pane keeps its selection across page changes; refresh it
+        // when the row is on the current page so edits are reflected.
+        setSelectedConfig(prev => prev ? rows.find(row => row.id === prev.id) || prev : null)
       }
     } catch (error) {
       console.error('Failed to fetch configs:', error)
@@ -445,14 +476,13 @@ export function TrainingPage() {
     })
   }
 
-  const filteredConfigs = configs.filter((config) => {
-    const matchesSearch = config.name.toLowerCase().includes(searchQuery.toLowerCase())
-    const matchesProject = filterProjectId === '__all__' || config.projectId === filterProjectId
-    return matchesSearch && matchesProject
-  })
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  const rangeStart = configs.length === 0 ? 0 : (page - 1) * PAGE_SIZE + 1
+  const rangeEnd = (page - 1) * PAGE_SIZE + configs.length
 
   const resetFilter = () => {
     setFilterProjectId('__all__')
+    setSearchInput('')
     setSearchQuery('')
   }
 
@@ -1522,8 +1552,8 @@ export function TrainingPage() {
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
                   <Input
                     placeholder="Search training configs..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
                     className="pl-9"
                   />
                 </div>
@@ -1532,6 +1562,11 @@ export function TrainingPage() {
                     <X className="w-4 h-4 mr-1" />
                     Clear
                   </Button>
+                )}
+                {!loading && (
+                  <p className="text-sm text-muted-foreground ml-auto">
+                    {`Showing ${rangeStart}–${rangeEnd} of ${total}`}
+                  </p>
                 )}
               </div>
             </CardContent>
@@ -1547,7 +1582,7 @@ export function TrainingPage() {
                 </Card>
               ))}
             </div>
-          ) : filteredConfigs.length === 0 ? (
+          ) : configs.length === 0 ? (
             <Card>
               <CardContent className="flex flex-col items-center justify-center py-12">
                 <Settings2 className="w-12 h-12 text-muted-foreground mb-4" />
@@ -1565,7 +1600,7 @@ export function TrainingPage() {
             </Card>
           ) : (
             <div className="space-y-3">
-              {filteredConfigs.map((config) => (
+              {configs.map((config) => (
                 <Card
                   key={config.id}
                   className={`cursor-pointer transition-all hover:shadow-md ${
@@ -1627,6 +1662,7 @@ export function TrainingPage() {
               ))}
             </div>
           )}
+          {!loading && <ListPagination page={page} pageCount={pageCount} onPageChange={setPage} />}
         </div>
 
         {/* YAML Preview — shows the stored config verbatim. */}

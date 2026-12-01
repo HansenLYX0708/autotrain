@@ -6,10 +6,13 @@ it to the original size — a single cv2.warpAffine, no padding, no gray corners
 
 Labels are rotated by the same affine. A rotated box that the crop would cut is
 replaced by the largest-area rectangle that keeps the box's *exact* orientation,
-is contained in the transformed box, and has all four corners inside the image.
-Ultralytics' own geometric augmentation (RandomPerspective) cannot do this: it
-clips segment points to the canvas and refits with cv2.minAreaRect, which gives
-cut boxes a wrong angle. See docs/LOCALIZATION_WORKFLOW.md.
+is contained in the transformed box, and has all four corners inside the image
+(box_mode="shrink", the online behaviour). The offline rotate-augment dataset
+tool instead uses box_mode="enclose": the smallest same-orientation rectangle
+that encloses the *visible* part of the box, whose corners may lie outside the
+image. Ultralytics' own geometric augmentation (RandomPerspective) cannot do
+this: it clips segment points to the canvas and refits with cv2.minAreaRect,
+which gives cut boxes a wrong angle. See docs/LOCALIZATION_WORKFLOW.md.
 
 Pure numpy + cv2; no shapely. Shared by the online training transform
 (install_inscribed_rotation below, injected in torchtrain/localization.py) and
@@ -159,12 +162,69 @@ def shrink_rotated_box(corners, w, h, min_side=MIN_SIDE_PX, margin=TOLERANCE):
     return np.clip(out, 0.0, [w - 0.0, h - 0.0])
 
 
-def rotate_image_inscribed(image, segments, angle_rad):
+def enclose_visible_box(corners, w, h, min_side=MIN_SIDE_PX):
+    """Smallest same-orientation rectangle enclosing the visible part of `corners`.
+
+    `corners` is a (4,2) cyclic rectangle (already transformed). The quad is
+    clipped to the image; the visible polygon's vertices are projected onto the
+    box's own axes and the min/max extents become the new half-sides. The box is
+    truncated along its axes with the angle kept exact; corners may lie outside
+    the image. Returns the 4 corners in the same cyclic order, or None when no
+    visible part of at least min_side remains.
+    """
+    c = corners.mean(axis=0)
+    edge_u = corners[1] - corners[0]
+    edge_v = corners[3] - corners[0]
+    a, b = np.hypot(*edge_u) / 2.0, np.hypot(*edge_v) / 2.0
+    if a <= 0 or b <= 0:
+        return None
+    u, v = edge_u / (2 * a), edge_v / (2 * b)
+    poly = [tuple(p) for p in corners]
+    for alpha, beta, bound in ((-1.0, 0.0, 0.0), (1.0, 0.0, w), (0.0, -1.0, 0.0), (0.0, 1.0, h)):
+        poly = _clip_halfplane(poly, alpha, beta, bound)
+        if not poly:
+            return None
+    pts = np.asarray(poly, dtype=np.float64) - c
+    lam, mu = pts @ u, pts @ v
+    l1, l2, m1, m2 = lam.min(), lam.max(), mu.min(), mu.max()
+    if l2 - l1 < min_side or m2 - m1 < min_side:
+        return None
+    return np.array([c + l * u + m * v for l, m in [(l1, m1), (l2, m1), (l2, m2), (l1, m2)]],
+                    dtype=np.float64)
+
+
+def _enclose_or_shrink(quad, w, h):
+    """Enclose-mode box, falling back to shrink when the result is degenerate.
+
+    Ultralytics' verify_image_label rejects a whole label file when a segment's
+    xywh exceeds [-0.01, 1.01] normalized, so an enclosed box whose axis-aligned
+    bbox centre falls outside the image — or whose AABB is wider/taller than
+    the image — is replaced by the (always in-bounds) shrunk box.
+    """
+    rect = enclose_visible_box(quad, w, h)
+    if rect is None:
+        return None
+    mins, maxs = rect.min(axis=0), rect.max(axis=0)
+    center = (mins + maxs) / 2.0
+    if (not (0.0 <= center[0] <= w and 0.0 <= center[1] <= h)
+            or maxs[0] - mins[0] > w or maxs[1] - mins[1] > h):
+        return shrink_rotated_box(quad, w, h)
+    return rect
+
+
+def rotate_image_inscribed(image, segments, angle_rad, box_mode="shrink"):
     """Rotate `image` and (N,4,2) pixel `segments` by `angle_rad` with inscribed crop.
 
+    `box_mode` is "shrink" (cut boxes become the largest in-image
+    same-orientation rectangle) or "enclose" (smallest same-orientation
+    rectangle enclosing the visible part; corners may leave the image).
+
     Returns (out_image, out_segments, keep_mask, stats). Dropped boxes are
-    removed from out_segments; stats has kept/shrunk/dropped counts.
+    removed from out_segments; stats has kept/shrunk/dropped counts ("shrunk"
+    counts boxes modified by either mode).
     """
+    if box_mode not in ("shrink", "enclose"):
+        raise ValueError("box_mode must be 'shrink' or 'enclose', got {!r}".format(box_mode))
     h, w = image.shape[:2]
     M = inscribed_matrix(w, h, angle_rad)
     out_image = cv2.warpAffine(image, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
@@ -182,12 +242,12 @@ def rotate_image_inscribed(image, segments, angle_rad):
             keep.append(True)
             stats["kept"] += 1
             continue
-        shrunk = shrink_rotated_box(quad, w, h)
-        if shrunk is None:
+        fixed = _enclose_or_shrink(quad, w, h) if box_mode == "enclose" else shrink_rotated_box(quad, w, h)
+        if fixed is None:
             keep.append(False)
             stats["dropped"] += 1
         else:
-            new_segments.append(shrunk)
+            new_segments.append(fixed)
             keep.append(True)
             stats["shrunk"] += 1
     out = np.array(new_segments, dtype=np.float64).reshape(-1, 4, 2) if new_segments else np.zeros((0, 4, 2))

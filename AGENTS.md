@@ -345,6 +345,14 @@ Things that bite:
 - Angle checkpoint selection disables mAP early stopping (`patience: 0`) and
   enforces recall / false-positive limits. Its `TrainingJob.bestMetric` is in
   degrees, not a 0–1 AP fraction. Monitoring uses the emitted selection mode.
+- Offline rotate-augment (dataset page) handles crop-cut OBBs differently from
+  the online transform: `box_mode='enclose'` writes the minimal same-angle
+  rectangle enclosing the visible part, so label txts can contain out-of-range
+  coords (`label_line(clip=False)`); the online `InscribedRotation` still
+  shrinks in-bounds. Ultralytics tolerates the out-of-range labels because
+  `verify_image_label` checks segment xywh with 1% tolerance — hence the
+  AABB-centre guard that falls back to shrink when the enclosed box is
+  degenerate.
 
 ### PaddleDetection specifics
 
@@ -354,6 +362,30 @@ The key carrying the detection head differs per meta-architecture:
 are backbone-specific — emitting CSPResNet's `layers`/`use_alpha` under a
 `MobileNetV3:` block is a hard failure. `DETECTION_PRESETS` in
 `src/lib/model-yaml.ts` encodes valid combinations.
+
+### Threshold analysis (PaddleDetection)
+
+The `analysis` validation-job type (`POST /api/validation-jobs`, Threshold
+Tuning page) runs `tools/eval.py --output_eval <dir>` and snapshots the raw
+detections for per-class post-processing analysis. Traps:
+
+- **Always pass `-o EvalDataset.allow_empty=true`.** `COCODataSet` silently
+  skips images with no annotations, and the annotation-free OK images are
+  exactly what the overkill stats measure.
+- **`bbox.json` only exists for `metric: COCO`.** A VOC metric writes nothing;
+  the route 400s at create time. With COCO + exit 0, a *missing* bbox.json
+  means zero detections, not an error.
+- **Category alignment is positional.** An override anno json's categories
+  must match the training eval anno in id+name order, or `category_id`
+  silently misaligns with `num_classes` — checked at create time.
+- **Thresholding, NMS and matching commute.** MultiClassNMS is per-class
+  greedy NMS; score thresholding, extra stricter NMS and greedy score-desc GT
+  matching can be applied in any order, so `det-tuning.ts` matches once and
+  evaluates every threshold as an O(n) scan. If a different NMS `name` shows
+  up (`tunable: false`), don't trust the fast path.
+- **Reports are analysis-only.** Tuned params live in `resultJson.reports`;
+  nothing reads them for deployment, inference or export — Paddle has no
+  per-class thresholds to apply them to.
 
 ### Log parsers: non-finite values
 
@@ -441,6 +473,57 @@ context — `crypto.randomUUID` and `navigator.clipboard` are `undefined` there
 through `src/lib/browser-safe.ts`: `uuid()` (getRandomValues/Math.random
 fallbacks) and `copyText()` (execCommand fallback). Server-side
 `import { randomUUID } from 'crypto'` is unaffected.
+
+### Dataset similarity cache and CNN weights
+
+The Similarity tab (`/api/datasets/analysis/similarity`) caches phash/CNN
+results in `{userDatabasePath}/.autotrain-analysis-cache/<datasetId>/` —
+deliberately outside the per-user folders so it does not count against
+storage quota — keyed by a fingerprint of the annotation files. Two things
+that bite:
+
+- **Similarity grouping is leader-centric, NOT union-find.** Transitive
+  clustering chained ~99% of one dataset into a single group; now each
+  unassigned item (priority: val first → annotations desc → key) becomes a
+  leader and absorbs only items within threshold OF ITSELF, so `score` is
+  always the distance/similarity to the leader. `annotationAware` (default
+  on) additionally requires matching per-class box counts and a greedy
+  IoU ≥ 0.5 box match on normalised coords — without it, AOI images of the
+  same product all look identical. A warm in-memory task predating `boxes` on
+  items is rebuilt by the GET route, so an HMR reload does not 500.
+
+### Dataset optimize (sharp geometry pitfalls)
+
+- `sharp.rotate(90)` is **clockwise**; the COCO bbox map for rot90 is
+  `[H-y-h, x, h, w]` (see `transformBbox`). Never call `.rotate()` without
+  args — EXIF auto-orient would desync pixels from COCO coordinates.
+- A `sharp(buf, {raw})` pipeline's `toBuffer()` emits **raw pixels**, not an
+  encoded image — re-wrapping that in `sharp(buf)` throws "Input buffer
+  contains unsupported image format" (this is how contrast/noise used to
+  crash oversample). Keep transforms on the pipeline and let the caller's
+  encoder (`.jpeg()`/`.png()`/`.tiff()`) encode.
+- sharp **cannot write .bmp/.gif** — synthetics sourced from those are saved
+  as `.png` and the file_name is renamed accordingly.
+- **This box is offline** — ResNet50 ImageNet weights are not necessarily
+  cached. `torchtrain/tools/dataset_embed.py` falls back to loading the
+  `backbone.body.*` tensors out of the cached FasterRCNN-COCO checkpoint
+  (265 tensors, covers resnet50 completely) before attempting any download.
+  A CNN run that "groups everything" is usually not a bug: inspection
+  datasets genuinely are near-identical frames.
+
+### Segmentation annotation sets
+
+Seg sets share `annotations/<user>/projects/<uuid>.json` with localization
+sets — readers must dispatch on `format` via `parseAnyProject()` in
+`src/lib/annotation-store.ts` (localization parses fail otherwise). Masks live
+in `<uuid>.masks/<sha1(image.name).hex>.png` as 8-bit paletted PNGs written by
+`src/lib/paletted-png.ts`; **the palette index IS the class id** (0 =
+`_background_`, 255 = `__ignore__`), so class reorder/deletion is a pixel
+remap — `templateRemap()` in `src/lib/segmentation-annotations.ts` plus
+`POST /api/annotation/projects/[id]/template` rewrites every stored mask
+server-side. Renaming classes in place does NOT need a remap. The dataset
+export (`src/lib/segmentation-import.ts`) produces the same layout as
+`tools/napari_seg/annotate.py --out`, so the two editors interoperate.
 
 ## Conventions
 

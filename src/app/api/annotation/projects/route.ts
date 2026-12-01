@@ -2,10 +2,9 @@ import { NextRequest, NextResponse } from 'next/server'
 import { mkdir } from 'fs/promises'
 import { requireAdmin } from '@/lib/auth'
 import { db } from '@/lib/db'
-import { projectSchema } from '@/lib/localization-annotations'
 import {
-  listAnnotationSets, projectsDir, readAnnotationSet, resolveAnnotationImagesRoot,
-  saveAnnotationSet, validId,
+  listAnnotationSets, listMaskNames, parseAnyProject, projectsDir, readAnnotationSet,
+  resolveAnnotationImagesRoot, saveAnnotationSet, validId,
 } from '@/lib/annotation-store'
 
 /** imagesRoot needs the owner's username + the shared storage root. */
@@ -34,7 +33,11 @@ export async function GET(request: NextRequest) {
       const resolve = await imagesRootResolver(auth.userId)
       return NextResponse.json({
         success: true, data: project,
-        meta: { imageFolder: meta.imageFolder, imagesRoot: resolve(meta.imageFolder) },
+        meta: {
+          imageFolder: meta.imageFolder, imagesRoot: resolve(meta.imageFolder),
+          ...(project.format === 'autotrain-segmentation'
+            ? { maskNames: [...await listMaskNames(root, project)] } : {}),
+        },
       })
     }
     const statusParam = params.get('status')
@@ -58,14 +61,21 @@ export async function POST(request: NextRequest) {
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid JSON' }, { status: 400 })
   }
-  const parsed = projectSchema.safeParse(raw)
-  if (!parsed.success) return NextResponse.json({ success: false, error: parsed.error.issues[0]?.message }, { status: 400 })
+  let parsed: ReturnType<typeof parseAnyProject>
+  try {
+    parsed = parseAnyProject(raw)
+  } catch (error) {
+    const message = error instanceof Error && 'issues' in error
+      ? (error as { issues: { message: string }[] }).issues[0]?.message
+      : error instanceof Error ? error.message : 'Invalid annotation project'
+    return NextResponse.json({ success: false, error: message }, { status: 400 })
+  }
   const root = projectsDir(auth.userId)
   try {
     await mkdir(root, { recursive: true })
     // Every save marks the set active and restarts the auto-archive countdown.
-    await saveAnnotationSet(root, parsed.data)
-    return NextResponse.json({ success: true, data: { id: parsed.data.id } })
+    await saveAnnotationSet(root, parsed)
+    return NextResponse.json({ success: true, data: { id: parsed.id } })
   } catch {
     return NextResponse.json({ success: false, error: 'Could not save annotation project' }, { status: 500 })
   }

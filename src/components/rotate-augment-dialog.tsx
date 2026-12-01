@@ -13,9 +13,13 @@ type Preview = {
   copies: number; newImages: number; totalImages: number; note: string;
 }
 
-export function RotateAugmentDialog({ datasets, onCreated }: { datasets: DatasetRow[]; onCreated: () => void }) {
+export function RotateAugmentDialog({ onCreated }: { onCreated: () => void }) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  // The full dataset list is fetched lazily on open: the Datasets page only
+  // holds the current page of rows since the list became server-paginated.
+  const [datasets, setDatasets] = useState<DatasetRow[]>([])
+  const [datasetsLoading, setDatasetsLoading] = useState(false)
   const [datasetId, setDatasetId] = useState('')
   const [name, setName] = useState('')
   const [degrees, setDegrees] = useState(10)
@@ -25,7 +29,15 @@ export function RotateAugmentDialog({ datasets, onCreated }: { datasets: Dataset
 
   const sources = datasets.filter(d => d.format === 'YOLOOBB' || d.format === '')
   useEffect(() => {
-    if (!open) { setDatasetId(''); setName(''); setPreview(null) }
+    if (!open) { setDatasetId(''); setName(''); setPreview(null); return }
+    let cancelled = false
+    setDatasetsLoading(true)
+    fetch('/api/datasets')
+      .then(res => res.ok ? res.json() : Promise.reject(new Error('fetch failed')))
+      .then(result => { if (!cancelled) setDatasets(Array.isArray(result.data) ? result.data : []) })
+      .catch(() => { if (!cancelled) setDatasets([]) })
+      .finally(() => { if (!cancelled) setDatasetsLoading(false) })
+    return () => { cancelled = true }
   }, [open])
   useEffect(() => { setPreview(null) }, [datasetId, degrees, copies, seed])
 
@@ -41,7 +53,7 @@ export function RotateAugmentDialog({ datasets, onCreated }: { datasets: Dataset
       if (action === 'preview') setPreview(result.data)
       else {
         const t = result.data.report.totals
-        toast({ title: 'Rotated-augmented dataset created', description: `Kept ${t.kept}, clipped ${t.shrunk}, dropped ${t.dropped} boxes.` })
+        toast({ title: 'Rotated-augmented dataset created', description: `Kept ${t.kept}, truncated ${t.shrunk}, dropped ${t.dropped} boxes.` })
         setOpen(false)
         onCreated()
       }
@@ -51,18 +63,22 @@ export function RotateAugmentDialog({ datasets, onCreated }: { datasets: Dataset
   }
 
   return <Dialog open={open} onOpenChange={value => { if (!busy) setOpen(value) }}>
-    <DialogTrigger asChild><Button variant="outline" disabled={!sources.length}>Create rotated-augmented dataset</Button></DialogTrigger>
+    <DialogTrigger asChild><Button variant="outline">Create rotated-augmented dataset</Button></DialogTrigger>
     <DialogContent className="sm:max-w-xl max-h-[90vh] overflow-y-auto">
       <DialogHeader>
         <DialogTitle>Create rotated-augmented dataset (OBB)</DialogTitle>
-        <DialogDescription>Apply inscribed-rotation augmentation to the training images (no gray borders; clipped boxes keep exact angles), producing a new dataset; val/test are copied as-is and the source is not modified.</DialogDescription>
+        <DialogDescription>Apply inscribed-rotation augmentation to the training images (no gray borders; boxes cut by the crop become the minimal same-angle rectangle enclosing their visible part and may extend past the image edge), producing a new dataset; val/test are copied as-is and the source is not modified.</DialogDescription>
       </DialogHeader>
       <fieldset disabled={busy} className="space-y-4">
         <div className="space-y-1"><Label>Source dataset</Label>
-          <select className="h-10 w-full rounded border bg-background px-3" value={datasetId} onChange={e => setDatasetId(e.target.value)}>
-            <option value="">Select a YOLOOBB dataset</option>
+          <select className="h-10 w-full rounded border bg-background px-3" value={datasetId} onChange={e => setDatasetId(e.target.value)} disabled={datasetsLoading}>
+            <option value="">{datasetsLoading ? 'Loading datasets…' : 'Select a YOLOOBB dataset'}</option>
             {sources.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
-          </select></div>
+          </select>
+          {!datasetsLoading && sources.length === 0 && (
+            <p className="text-xs text-muted-foreground">No YOLOOBB datasets found.</p>
+          )}
+        </div>
         <div className="space-y-1"><Label>New dataset name</Label>
           <Input value={name} onChange={e => setName(e.target.value)} placeholder="slider-rot10" /></div>
         <div className="grid grid-cols-3 gap-3">

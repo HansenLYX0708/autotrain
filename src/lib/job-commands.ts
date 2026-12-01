@@ -94,6 +94,44 @@ export function buildEvalCommand(options: EvalCommandOptions): string {
   return `${python} ${meta.scripts.eval} -c ${q(options.configPath)} -o weights=${options.weightsPath}`;
 }
 
+export interface AnalysisCommandOptions extends EvalCommandOptions {
+  /** Directory `--output_eval` writes `bbox.json` + `analysis.json` into. */
+  outputEvalDir: string;
+  /**
+   * Optional EvalDataset overrides for analysing a different labelled set.
+   * `datasetDir`/`annoPath` come from the override annotation json,
+   * `imageDir` is the override image folder. Forward slashes — ppdet `-o`
+   * values do no path unescaping.
+   */
+  evalDatasetOverride?: { datasetDir?: string; annoPath?: string; imageDir?: string };
+}
+
+/**
+ * Per-class threshold-analysis eval (PaddleDetection only).
+ *
+ * Runs `tools/eval.py` so the COCO metric writes `<outputEvalDir>/bbox.json`.
+ * `EvalDataset.allow_empty=true` is always forced: COCODataSet drops
+ * annotation-less images by default, and the OK images are exactly what the
+ * overkill stats need.
+ */
+export function buildAnalysisCommand(options: AnalysisCommandOptions): string {
+  const meta = frameworkMeta(options.framework);
+  const python = options.python ?? "python";
+  if (meta.cliStyle === "config-flags") {
+    // No torchtrain analysis runner in this version.
+    return "";
+  }
+  const opts = [`weights=${options.weightsPath}`, "EvalDataset.allow_empty=true"];
+  const o = options.evalDatasetOverride;
+  if (o?.datasetDir) opts.push(`EvalDataset.dataset_dir=${o.datasetDir.replace(/\\/g, "/")}`);
+  if (o?.annoPath) opts.push(`EvalDataset.anno_path=${o.annoPath.replace(/\\/g, "/")}`);
+  if (o?.imageDir) opts.push(`EvalDataset.image_dir=${o.imageDir.replace(/\\/g, "/")}`);
+  return (
+    `${python} ${meta.scripts.eval} -c ${q(options.configPath)} ` +
+    `-o ${opts.join(" ")} --output_eval ${q(options.outputEvalDir)}`
+  );
+}
+
 export interface InferCommandOptions extends EvalCommandOptions {
   /** Image file or directory. */
   inputPath: string;

@@ -14,7 +14,6 @@ import {
   Settings,
   Moon,
   Sun,
-  Bot,
   ChevronLeft,
   ChevronRight,
   PencilRuler,
@@ -25,6 +24,8 @@ import {
   AlertCircle,
   BookOpen,
   UploadCloud,
+  BarChart3,
+  SlidersHorizontal,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -47,11 +48,14 @@ import { LoginPage } from '@/components/pages/login'
 import { DashboardPage } from '@/components/pages/dashboard'
 import { ProjectsPage } from '@/components/pages/projects'
 import { DatasetsPage } from '@/components/pages/datasets'
+import { DatasetAnalysisPage } from '@/components/pages/dataset-analysis'
 import { ModelsPage } from '@/components/pages/models'
 import { TrainingPage } from '@/components/pages/training'
 import { JobsPage } from '@/components/pages/jobs'
 import { MonitoringPage } from '@/components/pages/monitoring'
 import { ValidationPage } from '@/components/pages/validation'
+import { ThresholdTuningPage } from '@/components/pages/threshold-tuning'
+import { CheckpointAnalysisPage } from '@/components/pages/checkpoint-analysis'
 import { SettingsPage } from '@/components/pages/settings'
 import { AnnotationPage } from '@/components/pages/annotation'
 import { UserManagementPage } from '@/components/pages/users'
@@ -76,6 +80,9 @@ const navigation = [
 
 // 管理员专属导航
 const adminNavigation = [
+  { id: 'analysis', name: 'Dataset Analysis', icon: BarChart3 },
+  { id: 'threshold-tuning', name: 'Threshold Tuning', icon: SlidersHorizontal },
+  { id: 'checkpoint-analysis', name: 'Checkpoint Analysis', icon: Cpu },
   { id: 'annotation', name: 'Annotation', icon: PencilRuler },
   { id: 'users', name: 'User Management', icon: Users },
 ]
@@ -84,12 +91,15 @@ const pageComponents: Record<string, React.ComponentType> = {
   dashboard: DashboardPage,
   projects: ProjectsPage,
   datasets: DatasetsPage,
+  analysis: DatasetAnalysisPage,
   uploads: UploadTasksPage,
   models: ModelsPage,
   training: TrainingPage,
   jobs: JobsPage,
   monitoring: MonitoringPage,
   validation: ValidationPage,
+  'threshold-tuning': ThresholdTuningPage,
+  'checkpoint-analysis': CheckpointAnalysisPage,
   annotation: AnnotationPage,
   settings: SettingsPage,
   users: UserManagementPage,
@@ -213,9 +223,7 @@ function AppContent() {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
         <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-primary to-primary/80 flex items-center justify-center animate-pulse">
-            <Bot className="w-5 h-5 text-primary-foreground" />
-          </div>
+          <img src="/logo.png" alt="" className="w-8 h-8 rounded-lg animate-pulse" />
           <span className="text-lg font-semibold">Loading...</span>
         </div>
       </div>
@@ -234,7 +242,8 @@ function AppContent() {
     ? [...navigation, ...adminNavigation]
     : navigation
 
-  const PageComponent = pageComponents[currentPage]
+  const restrictedPage = currentPage === 'settings' || adminNavigation.some(item => item.id === currentPage)
+  const PageComponent = pageComponents[!isAdmin && restrictedPage ? 'dashboard' : currentPage]
 
   return (
     <TooltipProvider delayDuration={0}>
@@ -249,9 +258,7 @@ function AppContent() {
           {/* Logo */}
           <div className="flex items-center h-16 px-4 border-b border-border">
             <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center">
-                <Bot className="w-5 h-5 text-white" />
-              </div>
+              <img src="/logo.png" alt="Hawkeye+" className="w-8 h-8 rounded-lg flex-shrink-0" />
               {!sidebarCollapsed && (
                 <span className="font-semibold text-lg">Hawkeye+</span>
               )}
@@ -337,7 +344,7 @@ function AppContent() {
         {/* Main Content */}
         <div
           className={cn(
-            'flex-1 transition-all duration-300 flex flex-col min-h-screen',
+            'flex-1 min-w-0 transition-all duration-300 flex flex-col min-h-screen',
             sidebarCollapsed ? 'ml-16' : 'ml-64'
           )}
         >

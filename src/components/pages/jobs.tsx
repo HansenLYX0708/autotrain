@@ -48,6 +48,7 @@ import {
   Copy,
   List,
   ChevronDown,
+  ChevronUp,
   ChevronRight,
   Terminal,
   Settings2,
@@ -59,6 +60,7 @@ import {
   FileX,
   History,
 } from 'lucide-react'
+import { ListPagination } from '@/components/list-pagination'
 import { toast } from '@/hooks/use-toast'
 
 interface Project {
@@ -178,7 +180,8 @@ export function JobsPage() {
   const [allDatasets, setAllDatasets] = useState<Dataset[]>([])
   const [allModels, setAllModels] = useState<Model[]>([])
   const [totalJobs, setTotalJobs] = useState(0)
-  const [showAll, setShowAll] = useState(false)
+  const [page, setPage] = useState(1)
+  const [expandedErrors, setExpandedErrors] = useState<Set<string>>(new Set())
   const [gpus, setGpus] = useState<GPUInfo[]>([])
   const [occupiedGpuIds, setOccupiedGpuIds] = useState<number[]>([])
   const [gpuUsageMap, setGpuUsageMap] = useState<Map<number, string[]>>(new Map())
@@ -232,23 +235,26 @@ export function JobsPage() {
     fetchConfigs()
   }, [])
 
-  // Re-fetch jobs when filter changes
+  const PAGE_SIZE = 10
+
+  // A new filter always starts on page 1.
+  useEffect(() => {
+    setPage(1)
+  }, [filterData])
+
+  // Re-fetch jobs when filter or page changes
   useEffect(() => {
     fetchJobs()
-  }, [filterData, showAll])
+  }, [filterData, page])
 
   const fetchJobs = async () => {
     try {
       setLoading(true)
       const params = new URLSearchParams()
-      
-      // If showAll is false, limit to 5 records
-      if (!showAll) {
-        params.append('limit', '5')
-      } else {
-        params.append('limit', '100')
-      }
-      
+
+      params.append('page', String(page))
+      params.append('limit', String(PAGE_SIZE))
+
       // Add filter parameters (only if not '__all__')
       if (filterData.projectId && filterData.projectId !== '__all__') {
         params.append('projectId', filterData.projectId)
@@ -267,7 +273,11 @@ export function JobsPage() {
       if (response.ok) {
         const data = await response.json()
         setJobs(data.data || [])
-        setTotalJobs(data.pagination?.total || 0)
+        const total = data.pagination?.total || 0
+        setTotalJobs(total)
+        // If the current page no longer exists (deletes/shrinking results), step back.
+        const lastPage = Math.max(1, Math.ceil(total / PAGE_SIZE))
+        if (page > lastPage) setPage(lastPage)
       }
     } catch (error) {
       console.error('Failed to fetch jobs:', error)
@@ -703,6 +713,18 @@ export function JobsPage() {
     })
   }
 
+  const toggleErrorExpand = (jobId: string) => {
+    setExpandedErrors(prev => {
+      const newSet = new Set(prev)
+      if (newSet.has(jobId)) {
+        newSet.delete(jobId)
+      } else {
+        newSet.add(jobId)
+      }
+      return newSet
+    })
+  }
+
   const resetForm = () => {
     setFormData(defaultFormData)
   }
@@ -734,7 +756,6 @@ export function JobsPage() {
 
   const resetFilter = () => {
     setFilterData(defaultFilterData)
-    setShowAll(false)
   }
 
   const hasActiveFilters = 
@@ -745,6 +766,9 @@ export function JobsPage() {
 
   const command = generateCommand()
   const commandDisplay = generateCommandDisplay()
+  const jobPageCount = Math.max(1, Math.ceil(totalJobs / PAGE_SIZE))
+  const jobRangeStart = jobs.length === 0 ? 0 : (page - 1) * PAGE_SIZE + 1
+  const jobRangeEnd = (page - 1) * PAGE_SIZE + jobs.length
 
   return (
     <div className="space-y-6">
@@ -1027,13 +1051,6 @@ export function JobsPage() {
                   Clear Filters
                 </Button>
               )}
-              <Button 
-                variant={showAll ? "default" : "outline"} 
-                size="sm"
-                onClick={() => setShowAll(!showAll)}
-              >
-                {showAll ? 'Show Latest 5' : `Show All (${totalJobs})`}
-              </Button>
             </div>
           </div>
         </CardHeader>
@@ -1139,6 +1156,11 @@ export function JobsPage() {
           </CardDescription>
         </CardHeader>
         <CardContent>
+          {!loading && totalJobs > 0 && (
+            <p className="text-sm text-muted-foreground mb-3">
+              {`Showing ${jobRangeStart}–${jobRangeEnd} of ${totalJobs}`}
+            </p>
+          )}
           {loading ? (
             <div className="flex flex-col items-center justify-center py-8 text-center">
               <RotateCcw className="w-12 h-12 text-muted-foreground mb-4 animate-spin" />
@@ -1200,17 +1222,37 @@ export function JobsPage() {
                               {job.currentLr && ` | LR: ${job.currentLr.toFixed(6)}`}
                             </div>
                           )}
-                          {job.status === 'failed' && job.errorMessage && (
+                          {job.status === 'failed' && job.errorMessage && (() => {
+                            const message = job.errorMessage
+                            const isLong = message.length > 160 || message.includes('\n')
+                            const expanded = expandedErrors.has(job.id)
+                            return (
                             <div className="mt-2 p-2 rounded bg-destructive/10 border border-destructive/20">
                               <div className="flex items-start gap-2">
                                   <AlertCircle className="w-4 h-4 text-destructive mt-0.5 flex-shrink-0" />
                                   <div className="flex-1 min-w-0">
                                       <p className="text-xs font-medium text-destructive">Error</p>
-                                      <p className="text-xs text-destructive/80 mt-0.5 break-words">{job.errorMessage}</p>
+                                      <div className={expanded ? 'mt-0.5 max-h-80 overflow-auto' : 'mt-0.5'}>
+                                        <p className={`text-xs text-destructive/80 wrap-anywhere ${expanded ? 'whitespace-pre-wrap' : 'line-clamp-2'}`}>{message}</p>
+                                      </div>
+                                      {isLong && (
+                                        <button
+                                          type="button"
+                                          className="mt-1 inline-flex items-center gap-1 text-xs text-destructive/80 hover:text-destructive"
+                                          onClick={(e) => { e.stopPropagation(); toggleErrorExpand(job.id) }}
+                                        >
+                                          {expanded ? (
+                                            <>Show less <ChevronUp className="w-3 h-3" /></>
+                                          ) : (
+                                            <>Show more <ChevronDown className="w-3 h-3" /></>
+                                          )}
+                                        </button>
+                                      )}
                                   </div>
                               </div>
                           </div>
-                          )}
+                            )
+                          })()}
                         </div>
                       </div>
                       <div className="flex items-center gap-2 ml-4">
@@ -1393,6 +1435,11 @@ export function JobsPage() {
                   </div>
                 </Collapsible>
               ))}
+            </div>
+          )}
+          {!loading && (
+            <div className="mt-4">
+              <ListPagination page={page} pageCount={jobPageCount} onPageChange={setPage} />
             </div>
           )}
         </CardContent>

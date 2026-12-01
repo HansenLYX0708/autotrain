@@ -8,7 +8,7 @@ import { Label } from '@/components/ui/label'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Alert, AlertDescription } from '@/components/ui/alert'
-import { AlertCircle, Loader2, Bot } from 'lucide-react'
+import { AlertCircle, Loader2 } from 'lucide-react'
 
 export function LoginPage() {
   const { login, register, isLoading } = useAuth()
@@ -69,9 +69,7 @@ export function LoginPage() {
       <div className="w-full max-w-md">
         {/* Logo */}
         <div className="flex items-center justify-center gap-2 mb-8">
-          <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-primary to-primary/80 flex items-center justify-center">
-            <Bot className="w-6 h-6 text-primary-foreground" />
-          </div>
+          <img src="/logo.png" alt="HawkeyePlus" className="w-10 h-10 rounded-lg" />
           <h1 className="text-2xl font-bold">HawkeyePlus</h1>
         </div>
 

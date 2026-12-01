@@ -12,6 +12,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
+import { ZodError } from 'zod'
 import { useAuth } from '@/contexts/auth-context'
 import { useUploadManager } from '@/contexts/upload-manager'
 import { resolveUploadedLabelmeImage, type ImageNameIndex } from '@/lib/labelme-image-match'
@@ -19,10 +20,12 @@ import { toast } from '@/hooks/use-toast'
 import { Download, Save, Undo2, Redo2, Trash2, ZoomIn, ZoomOut, FolderOpen, Crosshair, MousePointer2, Square, RotateCw, Archive, ArchiveRestore, Pencil, Plus, UploadCloud } from 'lucide-react'
 import {
   type AnnotationImage, type AnnotationObject, type AnnotationProject, type Point, type Split,
-  boxCorners, boxFromThreePoints, containsPoint, fromLabelme, imageIssues, insideImage,
+  applyTemplate, boxCorners, boxFromThreePoints, containsPoint, fromLabelme, imageIssues, insideImage,
   newProject, projectIssues, projectSchema, toLabelme,
   resizeBox, rotateBox,
 } from '@/lib/localization-annotations'
+import { TemplateEditor } from '@/components/annotation/template-editor'
+import { SegmentationEditor } from '@/components/annotation/segmentation-editor'
 import { predictionsSchema, predictionToImage } from '@/lib/localization-predictions'
 import { uuid } from '@/lib/browser-safe'
 
@@ -48,15 +51,20 @@ function download(name: string, value: unknown) {
   anchor.click()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
-function errorMessage(error: unknown) { return error instanceof Error ? error.message : String(error) }
-function report(error: unknown) { toast({ title: 'Action failed', description: errorMessage(error), variant: 'destructive' }) }
+export function errorMessage(error: unknown) {
+  // A thrown ZodError stringifies to the raw issues JSON; show the first issue.
+  if (error instanceof ZodError) return error.issues[0]?.message ?? 'Invalid data'
+  return error instanceof Error ? error.message : String(error)
+}
+export function report(error: unknown) { toast({ title: 'Action failed', description: errorMessage(error), variant: 'destructive' }) }
 const selectClass = 'h-9 w-full rounded-md border bg-background px-2 text-sm'
 const splitNames = { unassigned: 'Unassigned', train: 'Train', val: 'Val', test: 'Test' }
 type Tool = 'select' | 'rectangle' | 'obb' | 'point'
 type Asset = { url: string; width: number; height: number }
 
 type AnnotationSetRow = {
-  id: string; name: string; images: number; reviewedImages: number; instances: number; labels: number
+  id: string; name: string; kind: 'localization' | 'segmentation'; images: number
+  reviewedImages: number; instances: number; labels: number
   status: 'active' | 'archived'; activeSince: string; archiveAt?: string
   archivedAt?: string; archivedReason?: 'auto' | 'manual'; createdAt: string; modified: string
 }
@@ -70,7 +78,7 @@ const revokeAsset = (asset: Asset) => { if (asset.url.startsWith('blob:')) URL.r
  * "Annotation sets" management tab: lists saved sets (active / archived / all),
  * auto-archive countdown, and the rename / archive / export / delete actions.
  */
-function AnnotationSetsPanel({ refresh, onOpen, onNew }: { refresh: number; onOpen: (id: string) => Promise<void>; onNew: () => void }) {
+function AnnotationSetsPanel({ refresh, onOpen, onNew }: { refresh: number; onOpen: (id: string) => Promise<void>; onNew: (kind: 'localization' | 'segmentation') => void }) {
   const [status, setStatus] = useState<'active' | 'archived' | 'all'>('active')
   const [search, setSearch] = useState('')
   const [query, setQuery] = useState('')
@@ -141,7 +149,10 @@ function AnnotationSetsPanel({ refresh, onOpen, onNew }: { refresh: number; onOp
         <h1 className="text-2xl font-bold">Annotation sets</h1>
         <p className="text-sm text-muted-foreground">Sets not saved for 7 days are archived automatically. Import for training uses active sets only.</p>
       </div>
-      <Button onClick={onNew}><Plus className="mr-1 size-4" />New annotation set</Button>
+      <div className="flex gap-2">
+        <Button onClick={() => onNew('localization')}><Plus className="mr-1 size-4" />New box/keypoint set</Button>
+        <Button variant="outline" onClick={() => onNew('segmentation')}><Plus className="mr-1 size-4" />New segmentation set</Button>
+      </div>
     </div>
     <div className="flex flex-wrap items-center gap-3">
       <div className="flex items-center gap-1 rounded-md border p-1">
@@ -159,8 +170,9 @@ function AnnotationSetsPanel({ refresh, onOpen, onNew }: { refresh: number; onOp
         <TableHeader>
           <TableRow>
             <TableHead>Name</TableHead>
+            <TableHead>Type</TableHead>
             <TableHead>Images (reviewed)</TableHead>
-            <TableHead>Instances</TableHead>
+            <TableHead>Instances / masks</TableHead>
             <TableHead>Classes</TableHead>
             <TableHead>Status</TableHead>
             <TableHead>Last saved</TableHead>
@@ -171,6 +183,7 @@ function AnnotationSetsPanel({ refresh, onOpen, onNew }: { refresh: number; onOp
         <TableBody>
           {rows.map(set => <TableRow key={set.id}>
             <TableCell className="max-w-56"><span className="block truncate font-medium" title={set.name}>{set.name}</span><span className="text-xs text-muted-foreground">{set.id.slice(0, 8)}</span></TableCell>
+            <TableCell><Badge variant="outline">{set.kind === 'segmentation' ? 'Segmentation' : 'Localization'}</Badge></TableCell>
             <TableCell>{set.reviewedImages}/{set.images}</TableCell>
             <TableCell>{set.instances}</TableCell>
             <TableCell>{set.labels}</TableCell>
@@ -193,7 +206,7 @@ function AnnotationSetsPanel({ refresh, onOpen, onNew }: { refresh: number; onOp
               </div>
             </TableCell>
           </TableRow>)}
-          {sets && rows.length === 0 && <TableRow><TableCell colSpan={8} className="py-8 text-center text-sm text-muted-foreground">
+          {sets && rows.length === 0 && <TableRow><TableCell colSpan={9} className="py-8 text-center text-sm text-muted-foreground">
             {status === 'active' ? 'No active annotation sets. Create one, or check Archived.' : 'No annotation sets match.'}
           </TableCell></TableRow>}
         </TableBody>
@@ -246,8 +259,9 @@ export function AnnotationPage() {
   const [hover, setHover] = useState<Point | null>(null)
   const [zoom, setZoom] = useState(1)
   const zoomRef = useRef(1)
-  const [tab, setTab] = useState<'sets' | 'editor'>('sets')
+  const [tab, setTab] = useState<'sets' | 'editor' | 'segmentation'>('sets')
   const [setsVersion, setSetsVersion] = useState(0)
+  const [segOpen, setSegOpen] = useState<{ id: string | null; n: number } | null>(null)
   const zoomAnchor = useRef<{ px: number; py: number; ox: number; oy: number } | null>(null)
   const [busy, setBusy] = useState(false)
   const [preview, setPreview] = useState<AnnotationObject | null>(null)
@@ -256,8 +270,6 @@ export function AnnotationPage() {
   const viewport = useRef<HTMLDivElement>(null)
   const svg = useRef<SVGSVGElement>(null)
   const [settings, setSettings] = useState(false)
-  const [labelsDraft, setLabelsDraft] = useState('')
-  const [pointsDraft, setPointsDraft] = useState('')
   const [serverProjects, setServerProjects] = useState<Array<{ id: string; name: string; images: number; modified: string }> | null>(null)
   const [validation, setValidation] = useState<string[] | null>(null)
   const [showHelp, setShowHelp] = useState(false)
@@ -552,6 +564,11 @@ export function AnnotationPage() {
       const response = await fetch(`/api/annotation/projects?id=${encodeURIComponent(id)}`)
       const result = await response.json()
       if (!response.ok) throw new Error(result.error)
+      if (result.data?.format === 'autotrain-segmentation') {
+        setSegOpen(signal => ({ id, n: (signal?.n ?? 0) + 1 }))
+        setTab('segmentation')
+        return
+      }
       if (loadProject(result.data, result.meta)) setTab('editor')
     } catch (error) { report(error) }
   }
@@ -592,7 +609,12 @@ export function AnnotationPage() {
       toast({ title: 'Image upload started', description: `Files upload to annotation/${folderName} in the background and are linked to this set; track progress on the Upload Tasks page.` })
     } catch (error) { report(error) }
   }
-  function newAnnotationSet() {
+  function newAnnotationSet(kind: 'localization' | 'segmentation') {
+    if (kind === 'segmentation') {
+      setSegOpen(signal => ({ id: null, n: (signal?.n ?? 0) + 1 }))
+      setTab('segmentation')
+      return
+    }
     if (loadProject(newProject())) setTab('editor')
   }
 
@@ -700,15 +722,17 @@ export function AnnotationPage() {
     }
     return [...pending, hover]
   }
-  function changeTemplate() {
+  function changeTemplate(result: Record<string, { name: string; from: number | null }[]>) {
     try {
-      const parseNames = (text: string) => text.split(/\r?\n/).map(v => v.trim()).filter(Boolean)
-      const next = projectSchema.parse({ ...project, labels: parseNames(labelsDraft), keypointNames: parseNames(pointsDraft),
-        images: project.images.map(i => ({ ...i, reviewed: false })),
-      })
+      const next = projectSchema.parse(applyTemplate(project, result.labels, result.keypointNames))
       edit(next)
-      setSettings(false)
       cancelGesture()
+      const labelMap = new Map(result.labels.map(row => [project.labels[row.from ?? -1], row.name]))
+      setLabel(v => labelMap.get(v) ?? next.labels[0])
+      const keyMap = new Map(result.keypointNames.map(row => [project.keypointNames[row.from ?? -1], row.name]))
+      setKeypointName(v => keyMap.get(v) ?? next.keypointNames[0] ?? '')
+      setSettings(false)
+      toast({ title: 'Template applied', description: 'Renames and reorders keep annotations; deleted entries removed their instances.' })
     } catch (error) { report(error) }
   }
   function exportProject() {
@@ -775,10 +799,11 @@ export function AnnotationPage() {
   const issues = image ? imageIssues(image, project.keypointNames) : []
 
   return (
-    <Tabs value={tab} onValueChange={value => setTab(value as 'sets' | 'editor')} className="space-y-4">
+    <Tabs value={tab} onValueChange={value => setTab(value as 'sets' | 'editor' | 'segmentation')} className="space-y-4">
       <TabsList>
         <TabsTrigger value="sets">Annotation sets</TabsTrigger>
-        <TabsTrigger value="editor">Editor</TabsTrigger>
+        <TabsTrigger value="editor">Box / keypoint editor</TabsTrigger>
+        <TabsTrigger value="segmentation">Segmentation editor</TabsTrigger>
       </TabsList>
       <TabsContent value="sets">
         <AnnotationSetsPanel refresh={setsVersion} onOpen={openSavedSet} onNew={newAnnotationSet} />
@@ -814,6 +839,11 @@ export function AnnotationPage() {
               <input type="file" className="hidden" multiple {...{ webkitdirectory: '', directory: '' }}
                 disabled={busy} onChange={e => { void loadFolder(Array.from(e.target.files ?? [])); e.target.value = '' }} />
             </label>
+            <label className="block cursor-pointer rounded border border-dashed p-3 text-center text-sm">
+              Pick images
+              <input type="file" className="hidden" multiple accept="image/*,.json"
+                disabled={busy} onChange={e => { void loadFolder(Array.from(e.target.files ?? [])); e.target.value = '' }} />
+            </label>
             <Button className="w-full" variant="outline" disabled={busy || !project.images.some(item => localFiles.current.has(item.name))} onClick={() => void openUploadDialog()}>
               <UploadCloud className="mr-1 size-4" />Upload images to server
             </Button>
@@ -827,7 +857,7 @@ export function AnnotationPage() {
             </label>
             <Button className="w-full" variant="outline" disabled={busy || !project.images.length} onClick={openPrediction}>Model pre-labeling</Button>
             <Button className="w-full" variant="outline" onClick={() => loadProject(newProject())}>New project</Button>
-            <Button className="w-full" variant="outline" onClick={() => { setLabelsDraft(project.labels.join('\n')); setPointsDraft(project.keypointNames.join('\n')); setSettings(true) }}>Classes & keypoint template</Button>
+            <Button className="w-full" variant="outline" onClick={() => setSettings(true)}>Classes & keypoint template</Button>
             <p className="text-xs text-muted-foreground">Source images stay local. To resume, open the project first, then link the image root. Labelme JSON files sharing the image name in the same directory are supported.</p>
           </CardContent></Card>
           <div className="max-h-[420px] space-y-1 overflow-auto rounded border p-1" aria-label="Image list">
@@ -984,14 +1014,14 @@ export function AnnotationPage() {
         </fieldset>
         {busy && <div className="space-y-2"><p>{predictionProgress}</p><Button variant="outline" onClick={() => { stopPrediction.current = true; setPredictionProgress('Stopping after the current batch; completed results are kept') }}>Stop remaining images</Button></div>}
       </DialogContent></Dialog>
-      <Dialog open={settings} onOpenChange={setSettings}><DialogContent className="sm:max-w-2xl"><DialogHeader><DialogTitle>Classes & keypoint template</DialogTitle><DialogDescription>One name per line; the order defines the training class / keypoint order. The template applies to every class in the project; annotate workpieces with different structures in separate projects.</DialogDescription></DialogHeader>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <label className="text-sm">Classes<textarea className="mt-1 h-48 w-full rounded border bg-background p-2" value={labelsDraft} onChange={e => setLabelsDraft(e.target.value)} /></label>
-          <label className="text-sm">Keypoints<textarea className="mt-1 h-48 w-full rounded border bg-background p-2" value={pointsDraft} onChange={e => setPointsDraft(e.target.value)} /></label>
-        </div>
-        <p className="text-xs text-muted-foreground">datum_a/b/c are placeholders — replace them with meaningful names (e.g. hole, notch) before annotating. Name by workpiece structure, not by image orientation. Names already in use cannot be deleted or renamed directly; after changing the template all images must be re-reviewed.</p>
-        <Button onClick={changeTemplate}>Apply template</Button>
-      </DialogContent></Dialog>
+      <TemplateEditor open={settings} onOpenChange={setSettings} onApply={changeTemplate} exportName="localization-template"
+        description="The order defines the training class / keypoint order. The template applies to every object in the project; annotate workpieces with different structures in separate projects. datum_a/b/c are placeholders — replace them with meaningful names (e.g. hole, notch)."
+        sections={[
+          { key: 'labels', title: 'Classes', items: project.labels, min: 1,
+            usage: name => { const n = project.images.reduce((t, i) => t + i.objects.filter(o => o.label === name).length, 0); return `${n} instance${n === 1 ? '' : 's'}` } },
+          { key: 'keypointNames', title: 'Keypoints', items: project.keypointNames, min: 0,
+            usage: name => { const n = project.images.reduce((t, i) => t + i.objects.filter(o => name in o.keypoints).length, 0); return `${n} placed` } },
+        ]} />
       <Dialog open={serverProjects !== null} onOpenChange={open => !open && setServerProjects(null)}><DialogContent className="sm:max-w-xl"><DialogHeader><DialogTitle>Open my annotation project</DialogTitle><DialogDescription>After restoring, link the image folder again to resume annotating.</DialogDescription></DialogHeader>
         <div className="max-h-96 space-y-2 overflow-auto">{serverProjects?.length === 0 && <p className="text-sm">No saved projects yet.</p>}
           {serverProjects?.map(p => <Button key={p.id} variant="outline" className="h-auto w-full justify-start whitespace-normal text-left" onClick={async () => {
@@ -1030,6 +1060,9 @@ export function AnnotationPage() {
         <p className="text-sm">Shortcuts: Ctrl+S save · Ctrl+Z / Ctrl+Y undo/redo · ←/→ previous/next image · Delete removes the selected instance · +/− zoom · 0 fit · 1 100% · Ctrl+wheel zooms at the cursor · Alt+drag or middle-button pans.</p>
       </DialogContent></Dialog>
     </div>
+      </TabsContent>
+      <TabsContent value="segmentation">
+        <SegmentationEditor openSignal={segOpen} onSaved={() => setSetsVersion(v => v + 1)} />
       </TabsContent>
     </Tabs>
   )

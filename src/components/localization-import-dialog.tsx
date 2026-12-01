@@ -16,7 +16,7 @@ type ImportReport = {
 export function LocalizationImportDialog({ onImported }: { onImported: () => void }) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [projects, setProjects] = useState<{ id: string; name: string; images: number; imagesRoot?: string }[]>([])
+  const [projects, setProjects] = useState<{ id: string; name: string; kind?: string; images: number; imagesRoot?: string }[]>([])
   // Track the last auto-filled imagesRoot so a manual edit is not clobbered.
   const autoFilled = useRef('')
   const [form, setForm] = useState({
@@ -30,7 +30,7 @@ export function LocalizationImportDialog({ onImported }: { onImported: () => voi
     fetch('/api/annotation/projects').then(async response => {
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'Could not load saved annotations')
-      setProjects(result.data)
+      setProjects((result.data as { id: string; name: string; kind?: string; images: number; imagesRoot?: string }[]).filter(project => (project.kind ?? 'localization') === 'localization'))
     }).catch(error => toast({ title: 'Could not load saved annotations', description: String(error.message), variant: 'destructive' }))
   }, [open])
   const change = (value: Partial<typeof form>) => { setForm(previous => ({ ...previous, ...value })); setReport(null); setCreated(null) }

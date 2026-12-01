@@ -7,3 +7,5 @@ await cp(".next/static", ".next/standalone/.next/static", {
 await cp("public", ".next/standalone/public", {
   recursive: true,
 });
+
+await cp("tools/checkpoint_analysis.py", ".next/standalone/tools/checkpoint_analysis.py");

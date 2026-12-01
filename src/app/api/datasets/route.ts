@@ -78,38 +78,53 @@ export async function GET(request: NextRequest) {
 
     const { searchParams } = new URL(request.url);
     const projectId = searchParams.get('projectId');
+    const q = searchParams.get('q')?.trim() || '';
+    const pageParam = searchParams.get('page');
+    const pageSizeParam = searchParams.get('pageSize');
+    // Paginated listing for the Datasets page. With no paging params the full
+    // list is returned as before — other pages fetch this route for dropdowns.
+    const paginated = pageParam !== null || pageSizeParam !== null;
 
     // Build where clause with user filter
     const userFilter = buildUserFilter(userId, role, 'userId');
     const where: Record<string, unknown> = { ...userFilter };
-    
+
     if (projectId) {
       where.projectId = projectId;
     }
+    if (q) {
+      where.name = { contains: q };
+    }
 
-    const [datasets, systemConfig] = await Promise.all([
+    const include = {
+      project: {
+        select: {
+          id: true,
+          name: true,
+          framework: true,
+          status: true,
+        },
+      },
+      user: {
+        select: {
+          id: true,
+          username: true,
+        },
+      },
+    } as const;
+    const orderBy = { createdAt: 'desc' as const };
+
+    const pageSize = Math.max(1, Math.min(100, parseInt(pageSizeParam ?? '', 10) || 10));
+    const page = Math.max(1, parseInt(pageParam ?? '', 10) || 1);
+
+    const [datasets, total, systemConfig] = await Promise.all([
       db.dataset.findMany({
         where,
-        include: {
-          project: {
-            select: {
-              id: true,
-              name: true,
-              framework: true,
-              status: true,
-            },
-          },
-          user: {
-            select: {
-              id: true,
-              username: true,
-            },
-          },
-        },
-        orderBy: {
-          createdAt: 'desc',
-        },
+        include,
+        orderBy,
+        ...(paginated ? { skip: (page - 1) * pageSize, take: pageSize } : {}),
       }),
+      paginated ? db.dataset.count({ where }) : Promise.resolve(-1),
       db.systemConfig.findFirst(),
     ]);
 
@@ -125,6 +140,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       success: true,
       data,
+      ...(paginated ? { total, page, pageSize } : {}),
     });
   } catch (error) {
     console.error('Error fetching datasets:', error);

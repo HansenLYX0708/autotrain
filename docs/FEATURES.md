@@ -4,11 +4,16 @@
 
 应用是单页结构：左侧边栏切换模块，页面组件全部在 `src/components/pages/`。
 
+开发环境通过 `http://localhost:3000` 或本机局域网 IP 访问。Next.js 16 会检查开发脚本与 HMR 的来源；`next.config.ts` 的 `allowedDevOrigins` 包含本机主机名、回环地址和启动时的 IPv4 网卡地址，避免通过 IP 打开时脚本返回 403、页面停在 `Loading...`。网卡地址变化后需重启开发服务。同一工作目录只运行一个 `next dev`；遇到 `EADDRINUSE` 时先确认已有服务，不要删除正在使用的 `.next/dev/lock` 后启动第二个实例。
+
 | 侧边栏 | 组件 | 可见性 |
 |---|---|---|
 | Dashboard | `dashboard.tsx` | 全部用户 |
 | Projects | `projects.tsx` | 全部用户 |
 | Datasets | `datasets.tsx` | 全部用户 |
+| Dataset Analysis | `dataset-analysis.tsx` | **仅 admin** |
+| Threshold Tuning | `threshold-tuning.tsx` | **仅 admin** |
+| Checkpoint Analysis | `checkpoint-analysis.tsx` | **仅 admin** |
 | Models | `models.tsx` | 全部用户 |
 | Configurations | `training.tsx` | 全部用户 |
 | Jobs | `jobs.tsx` | 全部用户 |
@@ -18,6 +23,8 @@
 | User Management | `users.tsx` | **仅 admin** |
 | Settings（侧栏底部） | `settings.tsx` | **仅 admin** |
 | Manual（顶栏/页脚按钮） | `user-manual.tsx` | 全部用户 |
+
+**Checkpoint Analysis**：管理员可检查 PaddleDetection / TorchDet 权重的模块、逐层和逐卷积核统计，运行实际 COCO 验证消融，以及对选中权重做倍率搜索并保存改善候选。TorchDet 还支持按验证样本的原生损失梯度计算 Taylor 敏感度，为模块、层和输出通道排序。完整操作、指标限制和高级方法说明见 [CHECKPOINT_ANALYSIS.md](CHECKPOINT_ANALYSIS.md)。
 
 顶栏还有：用户手册入口、系统状态灯、主题切换（明/暗/跟随系统）、用户菜单（改密码、登出）。
 
@@ -62,7 +69,7 @@
 
 - 新建项目：名称、描述、**框架**（六选一）、任务类型。任务类型由框架推导——检测框架额外允许 `instance_segmentation`，其余框架只有唯一合法值。
 - 列表展示每个项目下的数据集 / 模型 / 配置 / 任务数量。
-- 列表两种视图：**Recent 5**（默认，按更新时间取 5 条）和 **All projects**（分页，每页 12 条）。搜索框按名称/描述在服务端过滤（约 300 ms 防抖），两种视图通用；切换视图或修改搜索回到第 1 页。
+- 列表服务端分页（每页 12 条，数字翻页）。搜索框按名称/描述在服务端过滤（约 300 ms 防抖）；修改搜索回到第 1 页。
 - 归档：把 `status` 置为 `archived`，Dashboard 不再统计。
 - **删除是级联的**：会连带删除该项目下所有数据集、模型、训练配置、训练任务与验证任务（已发布模型只解除关联）。
 
@@ -117,6 +124,17 @@
 ### 3.5 样本预览
 
 按类别抽样展示原图与标注。分割数据集用专门的 `SegSampleView` 组件叠加显示掩码——掩码经 `/api/datasets/image?colorize=1&classes=N` 按同一 VOC 调色板着色，**与训练读到的类别 id 完全一致**，所以肉眼看到的颜色错了就是标注错了。TIFF 会被自动转码成 PNG 以便浏览器显示。
+
+### 3.6 Dataset Analysis（数据集分析）
+
+侧栏「Dataset Analysis」页（管理员也可由 Datasets 详情面板的 **Analyze** 按钮带参跳转），**仅管理员可见和调用接口**，仅支持 COCO 检测数据集，五个页签：
+
+- **Overview**：图片/实例/类别/背景图数、平均每图标注数、不均衡比、归一化熵、Gini 系数；规则化优化建议（不均衡、稀少类、val 缺类、小目标占比、背景图占比、train/val 分布偏移）与数据问题表（缺文件、非法框、越界框、极小框、重复框、空类等，含示例文件名）。
+- **Classes**：每类实例/图片柱图、train vs val 占比对比、含分位数的明细表、类别共现矩阵。
+- **Location**：16×16 归一化框中心热力图（可按类筛选）、各类贴边率。
+- **Size**：目标边长 / 相对边长 / 长宽比直方图（均可按类筛选）、small/medium/large 堆叠柱、按类着色的 w×h 对数散点。
+- **Similarity**：近似重复检测。pHash（快）或 CNN 嵌入（慢但认语义重复）二选一 + 阈值滑杆，后台任务带进度轮询；分组为 leader 制（非传递闭包，不会一传到底合成巨组），勾选「Only treat as duplicates when annotations also match」（默认开）时还要求标注一致才判重复 —— AOI 整图相似但缺陷不同的图不会被误删。结果按组展示缩略图（`/api/datasets/image?thumb=192`），跨 train/val 组标红（数据泄漏）。keeper 规则：跨 split 组留 val，否则留标注最多的。每个非 keeper 成员可勾选「remove」（顶部显示已选数）；缓存落在 `{userDatabasePath}/.autotrain-analysis-cache/` 不占配额。
+- **Optimize**：用上一步勾选的 removeKeys + 欠采样（多数类限量、保护含稀少类的图、背景图限量）、过采样（几何+光度变换复制少数类图）、缺陷 copy-paste（上下文 pad、羽化、亮度匹配、落点 original/random、destination background/any）生成**新** COCO 数据集 `<name>_optimized`，源数据不动。Preview 给出每类 before/after 柱图、移除计数与 warnings；Render samples 渲染至多 4 张合成图缩略图（含框叠加）；Create（须先 Preview 当前选项）后台执行，产出数据集含 `optimize-report.json`，完成后可一键跳 Datasets。seed 决定计划、可复现。
 
 ---
 
@@ -195,7 +213,7 @@
 
 ### 列表
 
-按状态 / 项目 / 数据集 / 模型 / 配置筛选，分页（**默认每页 5 条**）。展示进度、当前 loss、学习率、耗时，以及失败任务的错误信息。
+按状态 / 项目 / 数据集 / 模型 / 配置筛选，服务端分页（每页 10 条）。展示进度、当前 loss、学习率、耗时，以及失败任务的错误信息——长错误默认折叠为两行，点「Show more」展开全文（超高时内部滚动）。
 
 ---
 
@@ -270,15 +288,30 @@
 
 `(用户, product, 名称)` 三元组唯一，重复注册返回 409。
 
+### 8.6 Threshold Tuning（阈值调优）
+
+独立的**管理员专属**页面，只支持 **PaddleDetection** 项目。普通用户的验证任务列表排除 analysis 任务，直接访问分析任务、快照和报告接口也被拒绝。对一个训练任务的检查点跑一次 COCO eval（`tools/eval.py --output_eval`），收集全部检出框与 GT，做**逐类别**后处理参数分析：score 阈值、最小框面积、最小边长、NMS IoU（仅 MultiClassNMS 可调，且只能比模型值更严）。
+
+- 指标分两层：**image-level**（NG 图零检出的 underkill、OK 图有检出的 overkill）和 **instance-level**（TP/FN/FP、recall、precision），并有 underkill escaped（整图零检出）、misclass（检出无该类 GT 的 NG 图）细分。
+- 匹配 IoU、baseline（draw_threshold，默认 0.5）可调；Auto-suggest 按 image/instance 准则在给定 underkill 上限内挑最高阈值。
+- 每类有阈值扫描曲线（underkill/overkill/FN/FP vs threshold）和 TP/FP 分数直方图；Underkill/Overkill 样本可点开看 GT（绿）与检出框（红，被过滤的虚线灰）叠加图。
+- **结论只存为报告**（`resultJson.reports`），可导出 JSON/CSV；**不影响**部署、推理、导出。Paddle 本身没有 per-class 阈值，这些参数是分析用的假设值。
+- 可指定另一套标注集（anno json + 图片目录，必须成对提供且类别 id+name 顺序与训练评估集一致，否则 400）——用于分析生产线上的漏检/误检样本。
+- 要求合并配置 `metric: COCO`（只有 COCO metric 会写 `bbox.json`）；输出目录为 `<save_dir>/analysis/<validationJobId>`。
+
 ---
 
 ## 9. Annotation（仅 admin）
 
-内置的**旋转框 + 结构关键点标注**工具，面向 slider ABS / tapring 等生产定位。页面分两个标签：**Annotation sets**（管理，默认）和 **Editor**（标注）。
+内置的**旋转框 + 结构关键点标注**工具，面向 slider ABS / tapring 等生产定位；另有**像素级分割标注**编辑器（`tools/napari_seg/annotate.py` 的网页移植）。页面分三个标签：**Annotation sets**（管理，默认）、**Box / keypoint editor** 和 **Segmentation editor**。
+
+- Annotation sets 标签页按 Active / Archived / All 过滤并搜索，表格含类型（Localization / Segmentation）、图片、实例/掩码数、类别数、状态、最后保存时间和自动归档倒计时；操作：打开进编辑器、改名、归档/激活、导出 JSON、删除（不删源图片）。**最后保存超过 7 天的集合自动归档**（懒归档，在列举/读取时写入 `<id>.meta.json` 边车）；每次保存会重新激活并重置计时。数据集导入与「打开已保存项目」只显示 active 集合。两种集合共用 `annotations/<user>/projects/` 目录，按项目 JSON 的 `format` 字段区分。
+- **Classes & keypoint template**（框编辑器）和分割编辑器的 **Template** 共用结构化模板编辑器：逐行改名即重命名、上下移调序、删除、追加；改名/调序保留已有标注，删除仍在使用的类别/点位会提示将移除其标注。支持导入 `.txt`（一行一名，class_names.txt 风格，`_background_` 行自动合并）与 `.json`（`autotrain-template` / 定位 / 分割项目 JSON，按名合并）及导出模板 JSON。只有真正删除内容的图片才需要重新确认。
 
 - 水平框两点绘制、旋转矩形三点绘制，支持数值调整、实例拖动、缩放和平移。缩放快捷键：`+`/`−` 步进、`0` 适配、`1` 100%、`Ctrl/⌘ + =/-/0` 等价（阻止浏览器整页缩放），`Ctrl+滚轮` 以光标为锚点缩放，工具栏按钮以视口中心为锚点。
-- Annotation sets 标签页按 Active / Archived / All 过滤并搜索，表格含图片、实例、类别数、状态、最后保存时间和自动归档倒计时；操作：打开进编辑器、改名、归档/激活、导出 JSON、删除（不删源图片）。**最后保存超过 7 天的集合自动归档**（懒归档，在列举/读取时写入 `<id>.meta.json` 边车）；每次保存会重新激活并重置计时。数据集导入与「打开已保存项目」只显示 active 集合。
 - 「导入定位标注」的 `detect` 任务把轴对齐框导出为标准 COCO 检测数据集（可选 TorchDet / PaddleDetection 框架），旋转框转包围盒并提示数量。
+- **Segmentation editor**：掩码为每像素一个类别 id（0 = `_background_`，255 = `__ignore__`），服务器以 8 位调色板 PNG 存于 `<id>.masks/`。工具：画笔/橡皮/油漆桶/拾取器/多边形（点击闭合或 Enter/双击），笔刷大小 `[` `]`（1–500），「仅涂背景」开关，轮廓模式，透明度与显隐（H），0–9 快捷选类。平移：Space/Alt/中键拖拽；缩放：Ctrl+滚轮（光标锚点）、Ctrl+=/-/0。逐图撤销/重做（按脏矩形记录，上限约 256 MB）。切换图片自动保存当前掩码；手编保存置 `reviewed:true, source:'manual'`，「标记已确认」用于审核导入的预测掩码。「导入 PaddleSeg 数据集目录」读 class_names.txt 按名合并模板并上传 JPEGImages/Annotations；「导入掩码（模型预测）」按文件名主干匹配、校验尺寸与调色板（RGB 吸附容差 30、>5% 脱色即拒收——`added_prediction` 会被拒，请用 `pseudo_color_prediction`）。模板重排/删除类别时经 `/template` 接口重写所有已存掩码（删除类可清零或置 255）。像素统计面板显示各类占比。
+- **导入分割标注**（Datasets 页）把有掩码的图片导出为 PaddleSeg 布局（JPEGImages + Annotations + train/val/test.txt + class_names.txt + autotrain_template.json），与 `annotate.py --out` 目录互相兼容；支持随机（group 感知）或沿用划分的 split、仅确认过滤、像素统计预览与三段配置创建。
 - 关键点按名称与实例关联，区分可见、遮挡但位置确定、无法确定；支持单点拖动。
 - 可配置类别/关键点模板，50 步撤销/重做，按采集批次设置 train/val/test，确认已完成标注或负样本。
 - 导入标准两点 Labelme 矩形和旋转矩形，保留关键点关联；任意透视四边形不会被错误转换为 OBB。
@@ -292,9 +325,9 @@
 
 **模型预测预标注**选择已训练检查点后直接显示预测实例（TorchOBB/TorchPose 旋转框/关键点，PaddleDetection 轴对齐检测框），默认保护已有人工标签。角点/边手柄缩放、黄色手柄旋转（Shift 吸附 15°），支持撤销。结果先待审核，人工逐图确认并保存后可进入训练数据；再次编辑会撤回确认。旧 `/api/annotation/save` 文件仍保留，旧标注可作为 Labelme 文件随原图导入。
 
-需要更强的分割标注能力时，用独立的 Python 工具：
+其它独立 Python 工具：
 
-- [`tools/napari_seg/`](../tools/napari_seg/readme.md) —— 基于 napari 的分割标注流程
+- [`tools/napari_seg/`](../tools/napari_seg/readme.md) —— 基于 napari 的分割标注流程（与网页分割编辑器输出互通）
 - [`tools/tem_analysis/`](../tools/tem_analysis/readme.md) —— TEM 图像的几何测量与报告
 
 ---
@@ -363,3 +396,8 @@ Paddle 环境里没有 `torch`，torch 环境里没有 `paddle`，而 anomalib �
 | 创建任务报「存储空间不足」 | 配额检查会预留 5 GB。联系 admin 扩容或清理数据 |
 | 上传大数据集失败 | 用分片上传路径；确认 `userDatabasePath` 已配置且磁盘有空间 |
 | EfficientAD 首次运行卡在下载 | 它会拉教师模型和 ImageNette（约 1.5 GB）。离线机器需预热缓存 |
+| Threshold analysis 创建报 400「metric: COCO」 | 只有 COCO metric 在 `--output_eval` 下写 `bbox.json`；VOC 配置无法分析 |
+| Threshold analysis 任务 failed 且日志写「snapshot failed」 | eval 成功但生成 `analysis.json` 失败（anno json 缺失/损坏、输出目录不可写）。看 outputLog 尾部原因 |
+| Threshold analysis 的 OK 图统计为 0 | EvalDataset 没生效 `allow_empty` 时无标注图被 COCODataSet 丢弃。平台命令强制 `EvalDataset.allow_empty=true`；若手动跑过 eval 记得带上 |
+| Threshold analysis 覆盖标注集报「categories do not match」 | 覆盖 anno json 的类别必须与原评估集 id+name 顺序一致，否则 category_id 与 num_classes 错位 |
+| 阈值表格里 NMS IoU 灰着 | 模型不是 MultiClassNMS，或要求的值不低于模型 `nms_threshold`（只能调得更严） |

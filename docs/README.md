@@ -11,6 +11,7 @@ Hawkeye+ AutoTrain Platform 的全部文档。项目总览见 [../README.md](../
 | 1 | [USER_MANUAL.md](USER_MANUAL.md) | 用户手册：环境要求、安装、快速开始、逐模块操作、常见问题 |
 | 2 | [FEATURES.md](FEATURES.md) | 功能模块说明：每个页面能做什么、背后发生了什么、故障速查表 |
 | 3 | [LOCALIZATION_WORKFLOW.md](LOCALIZATION_WORKFLOW.md) | slider ABS / tapring 旋转框与结构关键点：实施计划、标注规范、数据准备、训练/推理命令、生产验收 |
+| 4 | [CHECKPOINT_ANALYSIS.md](CHECKPOINT_ANALYSIS.md) | 管理员 checkpoint 模块/卷积核分析、TorchDet Taylor 敏感度、实测消融、权重搜索与候选复验 |
 
 应用内顶栏的 **Manual** 按钮也能直接打开一份同源手册。
 

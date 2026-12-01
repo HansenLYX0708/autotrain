@@ -128,7 +128,7 @@ export async function POST(request: NextRequest) {
     })
     const created = await db.dataset.create({
       data: {
-        name, description: `Inscribed rotation ±${degrees}°, ${copies} copies per train image, seed ${seed}. See augment-report.json.`,
+        name, description: `Inscribed rotation ±${degrees}°, ${copies} copies per train image, seed ${seed}; boxes cut by the crop enclose their visible part (may extend past the edge). See augment-report.json.`,
         projectId: dataset.projectId, userId: owner.id, format: 'YOLOOBB',
         datasetDir: base, trainImagePath: 'images/train', trainAnnoPath: 'labels/train',
         evalImagePath: 'images/val', evalAnnoPath: 'labels/val',

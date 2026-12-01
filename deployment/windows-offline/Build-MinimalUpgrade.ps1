@@ -41,7 +41,7 @@ foreach ($Entry in @(".next", "node_modules", "public", "package.json", "server.
 }
 # Python helpers spawned by API routes resolve relative to process.cwd() (the
 # standalone app dir), so ship them under payload\app.
-foreach ($Helper in @("tools\paddledet_annotate.py")) {
+foreach ($Helper in @("tools\paddledet_annotate.py", "tools\checkpoint_analysis.py")) {
     $Source = Join-Path $AppSource $Helper
     if (-not (Test-Path -LiteralPath $Source)) { throw "Missing runtime helper: $Helper" }
     $Target = Join-Path $Payload "app\$Helper"

@@ -25,6 +25,7 @@ export async function GET(request: NextRequest) {
     const filePath = searchParams.get('path');
     const colorize = searchParams.get('colorize') === '1';
     const classesParam = parseInt(searchParams.get('classes') || '0', 10);
+    const thumbParam = parseInt(searchParams.get('thumb') || '', 10);
 
     if (!filePath) {
       return NextResponse.json(
@@ -57,6 +58,21 @@ export async function GET(request: NextRequest) {
 
     const ext = path.extname(filePath).toLowerCase();
     const isTiff = ext === '.tif' || ext === '.tiff';
+
+    // Optional thumbnail: `thumb=<px>` (32..1024) downscales to a small JPEG so
+    // grids (dataset analysis similarity groups) don't ship full-size files.
+    if (Number.isInteger(thumbParam) && thumbParam >= 32 && thumbParam <= 1024) {
+      const jpeg = await sharp(filePath)
+        .resize(thumbParam, thumbParam, { fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality: 80 })
+        .toBuffer();
+      return new NextResponse(jpeg as unknown as BodyInit, {
+        headers: {
+          'Content-Type': 'image/jpeg',
+          'Cache-Control': 'public, max-age=86400',
+        },
+      });
+    }
 
     // Colorize path: decode raw, look up class-id -> RGB via VOC palette.
     if (colorize && classesParam > 0) {

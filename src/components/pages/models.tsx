@@ -49,6 +49,7 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from '@/hooks/use-toast'
+import { ListPagination } from '@/components/list-pagination'
 import { ConfigYamlPane, yamlSyntaxError } from '@/components/config-yaml-pane'
 import { DefaultConfigPicker } from '@/components/default-config-picker'
 import { asConfigFramework, configSchemaOf, type ConfigFramework } from '@/lib/training-yaml'
@@ -121,7 +122,10 @@ export function ModelsPage() {
   const [projects, setProjects] = useState<Project[]>([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [searchInput, setSearchInput] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
+  const [page, setPage] = useState(1)
+  const [total, setTotal] = useState(0)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [importDialogOpen, setImportDialogOpen] = useState(false)
   const [editingModel, setEditingModel] = useState<Model | null>(null)
@@ -149,17 +153,47 @@ export function ModelsPage() {
     customYaml: '',
   })
 
+  const PAGE_SIZE = 10
+
+  // Debounce the search input ~300 ms before it hits the server.
+  useEffect(() => {
+    const timer = setTimeout(() => setSearchQuery(searchInput.trim()), 300)
+    return () => clearTimeout(timer)
+  }, [searchInput])
+
+  // A new query or project filter always starts on page 1.
+  useEffect(() => {
+    setPage(1)
+  }, [searchQuery, filterProjectId])
+
   useEffect(() => {
     fetchModels()
+  }, [page, searchQuery, filterProjectId])
+
+  useEffect(() => {
     fetchProjects()
   }, [])
 
   const fetchModels = async () => {
     try {
-      const response = await fetch('/api/models')
+      const params = new URLSearchParams()
+      if (filterProjectId !== '__all__') params.set('projectId', filterProjectId)
+      if (searchQuery) params.set('q', searchQuery)
+      params.set('page', String(page))
+      params.set('pageSize', String(PAGE_SIZE))
+      const response = await fetch(`/api/models?${params}`)
       if (response.ok) {
         const data = await response.json()
-        setModels(data.data || data)
+        const rows: Model[] = data.data || data
+        setModels(rows)
+        setTotal(data.total ?? rows.length)
+        // If the current page no longer exists (deletes/shrinking results), step back.
+        const pageSize = data.pageSize || PAGE_SIZE
+        const lastPage = Math.max(1, Math.ceil((data.total ?? rows.length) / pageSize))
+        if (page > lastPage) setPage(lastPage)
+        // The detail pane keeps its selection across page changes; refresh it
+        // when the row is on the current page so edits are reflected.
+        setSelectedModel(prev => prev ? rows.find(row => row.id === prev.id) || prev : null)
       }
     } catch (error) {
       console.error('Failed to fetch models:', error)
@@ -550,14 +584,13 @@ export function ModelsPage() {
     })
   }
 
-  const filteredModels = models.filter((model) => {
-    const matchesSearch = model.name.toLowerCase().includes(searchQuery.toLowerCase())
-    const matchesProject = filterProjectId === '__all__' || model.projectId === filterProjectId
-    return matchesSearch && matchesProject
-  })
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  const rangeStart = models.length === 0 ? 0 : (page - 1) * PAGE_SIZE + 1
+  const rangeEnd = (page - 1) * PAGE_SIZE + models.length
 
   const resetFilter = () => {
     setFilterProjectId('__all__')
+    setSearchInput('')
     setSearchQuery('')
   }
 
@@ -1497,8 +1530,8 @@ export function ModelsPage() {
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
                   <Input
                     placeholder="Search models..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
                     className="pl-9"
                   />
                 </div>
@@ -1507,6 +1540,11 @@ export function ModelsPage() {
                     <X className="w-4 h-4 mr-1" />
                     Clear
                   </Button>
+                )}
+                {!loading && (
+                  <p className="text-sm text-muted-foreground ml-auto">
+                    {`Showing ${rangeStart}–${rangeEnd} of ${total}`}
+                  </p>
                 )}
               </div>
             </CardContent>
@@ -1522,7 +1560,7 @@ export function ModelsPage() {
                 </Card>
               ))}
             </div>
-          ) : filteredModels.length === 0 ? (
+          ) : models.length === 0 ? (
             <Card>
               <CardContent className="flex flex-col items-center justify-center py-12">
                 <Cpu className="w-12 h-12 text-muted-foreground mb-4" />
@@ -1540,7 +1578,7 @@ export function ModelsPage() {
             </Card>
           ) : (
             <div className="space-y-3">
-              {filteredModels.map((model) => (
+              {models.map((model) => (
                 <Card
                   key={model.id}
                   className={`cursor-pointer transition-all hover:shadow-md ${
@@ -1596,6 +1634,7 @@ export function ModelsPage() {
               ))}
             </div>
           )}
+          {!loading && <ListPagination page={page} pageCount={pageCount} onPageChange={setPage} />}
         </div>
 
         {/* Model Details — shows the stored config verbatim. */}

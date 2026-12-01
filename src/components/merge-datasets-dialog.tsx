@@ -25,9 +25,13 @@ const FORMAT_NAME: Record<string, string> = {
   YOLOPose: 'YOLOPose keypoints', AnomalyFolder: 'AnomalyFolder anomaly detection',
 }
 
-export function MergeDatasetsDialog({ datasets, onMerged }: { datasets: DatasetRow[]; onMerged: () => void }) {
+export function MergeDatasetsDialog({ onMerged }: { onMerged: () => void }) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  // The full dataset list is fetched lazily on open: the Datasets page only
+  // holds the current page of rows since the list became server-paginated.
+  const [datasets, setDatasets] = useState<DatasetRow[]>([])
+  const [datasetsLoading, setDatasetsLoading] = useState(false)
   const [selected, setSelected] = useState<string[]>([])
   const [name, setName] = useState('')
   const [projectId, setProjectId] = useState('')
@@ -57,7 +61,15 @@ export function MergeDatasetsDialog({ datasets, onMerged }: { datasets: DatasetR
   const pageRows = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)
 
   useEffect(() => {
-    if (!open) { setSelected([]); setName(''); setProjectId(''); setPreview(null); setAllowMismatch(false); setProjectFilter(''); setPage(1) }
+    if (!open) { setSelected([]); setName(''); setProjectId(''); setPreview(null); setAllowMismatch(false); setProjectFilter(''); setPage(1); return }
+    let cancelled = false
+    setDatasetsLoading(true)
+    fetch('/api/datasets')
+      .then(res => res.ok ? res.json() : Promise.reject(new Error('fetch failed')))
+      .then(result => { if (!cancelled) setDatasets(Array.isArray(result.data) ? result.data : []) })
+      .catch(() => { if (!cancelled) setDatasets([]) })
+      .finally(() => { if (!cancelled) setDatasetsLoading(false) })
+    return () => { cancelled = true }
   }, [open])
   useEffect(() => { setPreview(null) }, [selected, name, projectId])
 
@@ -112,6 +124,7 @@ export function MergeDatasetsDialog({ datasets, onMerged }: { datasets: DatasetR
             {filterProjects.map(([id, pname]) => <option key={id} value={id}>{pname}</option>)}
           </select>
           <div className="max-h-56 overflow-y-auto rounded border p-2 space-y-1">
+            {datasetsLoading && <p className="text-xs text-muted-foreground py-2 text-center">Loading datasets…</p>}
             {pageRows.map(d => {
               const picked = selected.includes(d.id)
               const ok = picked || compatible(d)

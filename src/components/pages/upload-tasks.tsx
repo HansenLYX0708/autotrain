@@ -5,14 +5,7 @@ import { RefreshCw, UploadCloud, FolderOpen, XCircle, Trash2 } from 'lucide-reac
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
-import {
-  Pagination,
-  PaginationContent,
-  PaginationItem,
-  PaginationLink,
-  PaginationNext,
-  PaginationPrevious,
-} from '@/components/ui/pagination'
+import { ListPagination } from '@/components/list-pagination'
 import {
   Table,
   TableBody,
@@ -306,28 +299,8 @@ export function UploadTasksPage() {
             </TableBody>
           </Table>
         )}
-        {!loading && pageCount > 1 && (
-          <Pagination className="mt-4">
-            <PaginationContent>
-              <PaginationItem>
-                <PaginationPrevious
-                  aria-disabled={page <= 1}
-                  className={page <= 1 ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
-                  onClick={(e) => { e.preventDefault(); if (page > 1) setPage(page - 1) }}
-                />
-              </PaginationItem>
-              <PaginationItem>
-                <PaginationLink className="pointer-events-none">Page {page} of {pageCount}</PaginationLink>
-              </PaginationItem>
-              <PaginationItem>
-                <PaginationNext
-                  aria-disabled={page >= pageCount}
-                  className={page >= pageCount ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
-                  onClick={(e) => { e.preventDefault(); if (page < pageCount) setPage(page + 1) }}
-                />
-              </PaginationItem>
-            </PaginationContent>
-          </Pagination>
+        {!loading && (
+          <ListPagination page={page} pageCount={pageCount} onPageChange={setPage} />
         )}
       </div>
     </div>

@@ -12,14 +12,33 @@
  * Sets without a sidecar (everything saved before this feature) derive
  * activeSince/createdAt from the project file's mtime/birthtime, so legacy sets
  * older than 7 days auto-archive on the first listing — that is intended.
+ *
+ * Segmentation sets (format 'autotrain-segmentation') share this directory so
+ * list/archive/rename/delete/upload-images work identically; their pixel masks
+ * live in `<uuid>.masks/<sha1(image.name).hex>.png` as 8-bit paletted PNGs.
+ * Readers must dispatch on the `format` field via `parseAnyProject`.
  */
 import fs from 'fs/promises'
 import path from 'path'
 import { randomUUID } from 'crypto'
+import { createHash } from 'crypto'
 import { projectSchema, type AnnotationProject } from './localization-annotations'
+import { segPalette, segProjectSchema, type SegProject } from './segmentation-annotations'
+import { encodePalettedPng } from './paletted-png'
 import { isInside, toSafeSlug } from './safe-path'
 
 export const ARCHIVE_AFTER_DAYS = 7
+
+export type AnyAnnotationProject = AnnotationProject | SegProject
+export type AnnotationKind = 'localization' | 'segmentation'
+
+/** Parse a stored project JSON, dispatching on its `format` field. */
+export function parseAnyProject(raw: unknown): AnyAnnotationProject {
+  const format = (raw as { format?: string } | null)?.format
+  if (format === 'autotrain-localization') return projectSchema.parse(raw)
+  if (format === 'autotrain-segmentation') return segProjectSchema.parse(raw)
+  throw new Error(`Unknown annotation project format: ${String(format)}`)
+}
 
 export type AnnotationSetStatus = 'active' | 'archived'
 export type ArchivedReason = 'auto' | 'manual'
@@ -43,6 +62,7 @@ export interface AnnotationSetMeta {
 export interface AnnotationSetSummary extends AnnotationSetMeta {
   id: string
   name: string
+  kind: AnnotationKind
   images: number
   reviewedImages: number
   instances: number
@@ -80,6 +100,45 @@ export const validId = (id: string) =>
 
 export const projectPath = (dir: string, id: string) => path.join(dir, `${id}.json`)
 const metaPath = (dir: string, id: string) => path.join(dir, `${id}.meta.json`)
+const masksDir = (dir: string, id: string) => path.join(dir, `${id}.masks`)
+
+/**
+ * Mask file for one image: `<uuid>.masks/<sha1(image.name).hex>.png`.
+ * Hashing the relative-path image name keeps mask files flat, unambiguous
+ * and immune to characters the filesystem cannot store.
+ */
+export function maskPath(dir: string, id: string, imageName: string) {
+  const file = path.join(masksDir(dir, id), `${createHash('sha1').update(imageName).digest('hex')}.png`)
+  if (!isInside(dir, file)) throw new Error('Invalid mask path')
+  return file
+}
+
+/** Atomically replace a stored mask (crash mid-write cannot leave half a PNG). */
+export async function writeMaskAtomic(file: string, width: number, height: number, labels: Uint8Array, numClasses: number) {
+  const png = encodePalettedPng(width, height, labels, segPalette(numClasses))
+  const temporary = `${file}.${randomUUID()}.tmp`
+  try {
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(temporary, png)
+    await fs.rename(temporary, file)
+  } finally {
+    await fs.unlink(temporary).catch(() => {})
+  }
+}
+
+/** Image names that have a stored mask, in project order. */
+export async function listMaskNames(dir: string, project: AnyAnnotationProject): Promise<Set<string>> {
+  const names = await fs.readdir(masksDir(dir, project.id)).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return [] as string[]
+    throw error
+  })
+  const hashes = new Set(names.filter(n => n.endsWith('.png')).map(n => n.slice(0, -4)))
+  return new Set(
+    project.images
+      .filter(image => hashes.has(createHash('sha1').update(image.name).digest('hex')))
+      .map(image => image.name),
+  )
+}
 
 /** Same tmp-then-rename pattern as the project POST: a crash mid-write cannot leave half a file. */
 async function writeJsonAtomic(file: string, value: unknown) {
@@ -129,39 +188,46 @@ async function effectiveMeta(
 }
 
 /** Read a project JSON, validating it against the shared schema. */
-export async function readAnnotationProject(dir: string, id: string): Promise<AnnotationProject> {
-  return projectSchema.parse(JSON.parse(await fs.readFile(projectPath(dir, id), 'utf8')))
+export async function readAnnotationProject(dir: string, id: string): Promise<AnyAnnotationProject> {
+  return parseAnyProject(JSON.parse(await fs.readFile(projectPath(dir, id), 'utf8')))
 }
 
 /** Read the project plus its effective lifecycle meta (applies lazy auto-archive). */
 export async function readAnnotationSet(
   dir: string,
   id: string,
-): Promise<{ project: AnnotationProject; meta: AnnotationSetMeta; modified: string; raw: string }> {
+): Promise<{ project: AnyAnnotationProject; meta: AnnotationSetMeta; modified: string; raw: string }> {
   const file = projectPath(dir, id)
   const [raw, stats] = await Promise.all([fs.readFile(file, 'utf8'), fs.stat(file)])
   return {
-    project: projectSchema.parse(JSON.parse(raw)),
+    project: parseAnyProject(JSON.parse(raw)),
     meta: await effectiveMeta(dir, id, stats),
     modified: stats.mtime.toISOString(),
     raw,
   }
 }
 
-function summarize(
+async function summarize(
+  dir: string,
   id: string,
-  project: AnnotationProject,
+  project: AnyAnnotationProject,
   meta: AnnotationSetMeta,
   modified: string,
   imagesRootFor?: (imageFolder?: string) => string | undefined,
-): AnnotationSetSummary {
+): Promise<AnnotationSetSummary> {
+  const segmentation = project.format === 'autotrain-segmentation'
+  // For segmentation sets "instances" counts stored mask files.
+  const instances = segmentation
+    ? (await fs.readdir(masksDir(dir, id)).catch(() => [] as string[])).filter(n => n.endsWith('.png')).length
+    : project.images.reduce((total, image) => total + image.objects.length, 0)
   return {
     id,
     name: project.name,
+    kind: segmentation ? 'segmentation' : 'localization',
     images: project.images.length,
     reviewedImages: project.images.filter(image => image.reviewed).length,
-    instances: project.images.reduce((total, image) => total + image.objects.length, 0),
-    labels: project.labels.length,
+    instances,
+    labels: segmentation ? project.classes.length - 1 : project.labels.length,
     status: meta.status,
     activeSince: meta.activeSince,
     archiveAt: meta.status === 'active'
@@ -192,7 +258,7 @@ export async function listAnnotationSets(
     .filter(validId)
   const sets = await Promise.all(ids.map(async id => {
     const { project, meta, modified } = await readAnnotationSet(dir, id)
-    return summarize(id, project, meta, modified, imagesRootFor)
+    return summarize(dir, id, project, meta, modified, imagesRootFor)
   }))
   const status = options.status ?? 'active'
   const q = options.q?.trim().toLowerCase() || ''
@@ -205,7 +271,7 @@ export async function listAnnotationSets(
  * Save a project JSON atomically and mark the set active — a save restarts the
  * auto-archive countdown and re-activates an archived set.
  */
-export async function saveAnnotationSet(dir: string, project: AnnotationProject) {
+export async function saveAnnotationSet(dir: string, project: AnyAnnotationProject) {
   const id = project.id
   const file = projectPath(dir, id)
   const previous = await fs.stat(file).then(stats => stats, () => null)
@@ -245,7 +311,7 @@ export async function setAnnotationSetImageFolder(dir: string, id: string, image
 
 /** Rename rewrites the project JSON atomically (the schema owns the name). */
 export async function renameAnnotationSet(dir: string, id: string, name: string) {
-  const project = projectSchema.parse({
+  const project = parseAnyProject({
     ...JSON.parse(await fs.readFile(projectPath(dir, id), 'utf8')),
     name,
   })
@@ -254,7 +320,9 @@ export async function renameAnnotationSet(dir: string, id: string, name: string)
 
 export async function deleteAnnotationSet(dir: string, id: string) {
   const file = projectPath(dir, id)
-  if (!isInside(dir, file)) throw new Error('Invalid annotation project path')
+  const masks = masksDir(dir, id)
+  if (!isInside(dir, file) || !isInside(dir, masks)) throw new Error('Invalid annotation project path')
   await fs.unlink(file)
   await fs.unlink(metaPath(dir, id)).catch(() => {})
+  await fs.rm(masks, { recursive: true, force: true }).catch(() => {})
 }

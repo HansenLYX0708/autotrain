@@ -1,3 +1,13 @@
+# napari_seg annotator
+
+The same workflow now exists **in the web app**: Annotation page ->
+"Segmentation editor" paints the identical uint8 label maps (palette index ==
+class id, 255 = `__ignore__`) and "Import segmentation annotations" in Datasets
+writes this exact `JPEGImages/ + Annotations/ + train.txt + val.txt +
+class_names.txt` layout. Output dirs interoperate both ways: point
+`annotate.py --out` at a directory the web import produced, or import an
+`annotate.py` output dir in the editor via "Import PaddleSeg dataset folder".
+
 ## installer
 
 ```powershell

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { notFoundOrDenied, requireOwnedScope } from '@/lib/auth';
+import { notFoundOrDenied, requireOwnedScope, requireAdmin } from '@/lib/auth';
 
 /**
  * Authenticate and confirm the caller owns this validation job. These handlers
@@ -13,6 +13,10 @@ async function requireValidationJobAccess(request: NextRequest, id: string) {
 
   const job = await db.validationJob.findFirst({ where: scope.where });
   if (!job) return { error: notFoundOrDenied('Validation job') };
+  if (job.type === 'analysis') {
+    const admin = await requireAdmin(request);
+    if (admin instanceof NextResponse) return { error: admin };
+  }
 
   return { scope, job };
 }
@@ -75,9 +79,13 @@ export async function PUT(
     if (access.error) return access.error;
 
     const body = await request.json();
+    if (body.type === 'analysis') {
+      const admin = await requireAdmin(request);
+      if (admin instanceof NextResponse) return admin;
+    }
 
     // Validate type if provided
-    const validTypes = ['eval', 'infer'];
+    const validTypes = ['eval', 'infer', 'analysis'];
     if (body.type && !validTypes.includes(body.type)) {
       return NextResponse.json(
         { success: false, error: `Invalid type. Must be one of: ${validTypes.join(', ')}` },

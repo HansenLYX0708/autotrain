@@ -11,8 +11,9 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from torchtrain.inscribed_rotation import (  # noqa: E402
-    InscribedRotation, apply_matrix, inscribed_matrix, inscribed_scale,
-    rotate_image_inscribed, shrink_rotated_box,
+    InscribedRotation, apply_matrix, enclose_visible_box, inscribed_matrix,
+    inscribed_scale, rotate_image_inscribed, shrink_rotated_box,
+    _clip_halfplane,
 )
 
 
@@ -184,6 +185,99 @@ class _FakeInstances:
 
     def denormalize(self, w, h):
         pass
+
+
+def _local_coords(pts, quad):
+    """Express pts in quad's own frame: ((P-c)·u, (P-c)·v)."""
+    c = quad.mean(axis=0)
+    u = (quad[1] - quad[0]) / np.hypot(*(quad[1] - quad[0]))
+    v = (quad[3] - quad[0]) / np.hypot(*(quad[3] - quad[0]))
+    rel = np.asarray(pts, dtype=np.float64) - c
+    return rel @ u, rel @ v
+
+
+def _clip_to_image(quad, w, h):
+    poly = [tuple(p) for p in quad]
+    for a, b, bound in ((-1.0, 0.0, 0.0), (1.0, 0.0, w), (0.0, -1.0, 0.0), (0.0, 1.0, h)):
+        poly = _clip_halfplane(poly, a, b, bound)
+    return np.asarray(poly, dtype=np.float64)
+
+
+def test_enclose_inside_box_identical():
+    quad = box_corners(160, 120, 60, 20, 15)
+    out = enclose_visible_box(quad, 320, 240)
+    assert out is not None
+    assert np.allclose(out, quad, atol=1e-9), (out, quad)
+
+
+def test_enclose_straddling_edge():
+    w, h = 320, 240
+    quad = box_corners(310, 120, 60, 20, 10)
+    out = enclose_visible_box(quad, w, h)
+    assert out is not None
+    # Exact same angle.
+    a_in = math.degrees(math.atan2((quad[1] - quad[0])[1], (quad[1] - quad[0])[0]))
+    a_out = math.degrees(math.atan2((out[1] - out[0])[1], (out[1] - out[0])[0]))
+    assert abs(a_out - a_in) < 1e-9, (a_in, a_out)
+    # Contained in the original box: local coords within ±a, ±b.
+    a = np.hypot(*(quad[1] - quad[0])) / 2
+    b = np.hypot(*(quad[3] - quad[0])) / 2
+    lam, mu = _local_coords(out, quad)
+    assert (np.abs(lam) <= a + 1e-6).all() and (np.abs(mu) <= b + 1e-6).all()
+    # Every visible clipped-polygon vertex lies inside the result.
+    visible = _clip_to_image(quad, w, h)
+    rl, rm = _local_coords(visible, out)
+    ra = np.hypot(*(out[1] - out[0])) / 2
+    rb = np.hypot(*(out[3] - out[0])) / 2
+    assert (np.abs(rl) <= ra + 1e-6).all() and (np.abs(rm) <= rb + 1e-6).all()
+    # At least one corner extends past the image edge.
+    assert (out[:, 0] > w).any(), out
+    # No smaller than the shrunk alternative.
+    shrunk = shrink_rotated_box(quad, w, h)
+    assert shrunk is not None
+    area = lambda q: abs(np.cross(q[1] - q[0], q[3] - q[0]))
+    assert area(out) >= area(shrunk) - 1e-6
+
+
+def test_enclose_entirely_outside():
+    assert enclose_visible_box(box_corners(500, 120, 60, 20, 10), 320, 240) is None
+    assert enclose_visible_box(box_corners(160, -200, 60, 20, -30), 320, 240) is None
+
+
+def test_rotate_box_modes():
+    rng = np.random.default_rng(5)
+    w, h = 320, 240
+    img = rng.integers(0, 255, (h, w, 3), dtype=np.uint8)
+    segs = np.stack([box_corners(160, 120, 60, 20, 30), box_corners(300, 200, 80, 40, -25)])
+    out_e = rotate_image_inscribed(img, segs, math.radians(12), box_mode="enclose")
+    out_s = rotate_image_inscribed(img, segs, math.radians(12), box_mode="shrink")
+    assert np.array_equal(out_e[0], out_s[0])
+    assert out_e[3]["kept"] == out_s[3]["kept"]
+    assert out_e[3]["kept"] + out_e[3]["shrunk"] + out_e[3]["dropped"] == len(segs)
+    assert out_e[2].tolist() == out_s[2].tolist()
+    try:
+        rotate_image_inscribed(img, segs, math.radians(12), box_mode="bogus")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid box_mode did not raise")
+
+
+def test_label_line_unclipped():
+    from torchtrain.localization_data import corners as ld_corners, label_line
+    image = {"width": 320, "height": 240}
+    obj = {"cx": 310.0, "cy": 120.0, "width": 60.0, "height": 20.0, "angle": 10.0,
+           "label": "part", "kind": "obb", "keypoints": {}}
+    line = label_line(obj, image, ["part"], [], "obb", clip=False)
+    cls, vals = line.split()[0], [float(v) for v in line.split()[1:]]
+    assert cls == "0" and len(vals) == 8
+    assert any(v > 1.0 or v < 0.0 for v in vals), vals
+    # Same corner order as corners(): normalized corner i pairs with vertex i.
+    expected = [v for x, y in ld_corners(obj) for v in (x / 320.0, y / 240.0)]
+    assert np.allclose(vals, expected, atol=1e-9)
+    # clip=True keeps the old clamped behaviour.
+    clipped = [float(v) for v in label_line(obj, image, ["part"], [], "obb").split()[1:]]
+    assert all(0.0 <= v <= 1.0 for v in clipped)
 
 
 if __name__ == "__main__":

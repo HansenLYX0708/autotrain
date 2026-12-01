@@ -831,6 +831,20 @@ const manualSections: StepSection[] = [
           </div>
         ),
       },
+      {
+        title: '7.6 Threshold Tuning (PaddleDetection)',
+        content: (
+          <div className="space-y-3">
+            <p>Analyse per-class post-processing trade-offs on the <strong>Threshold Tuning</strong> page:</p>
+            <ol className="list-decimal list-inside space-y-2">
+              <li>Select a PaddleDetection training job + checkpoint and click <strong>"Run Analysis"</strong> (optionally point at a different labelled set: anno JSON + image dir)</li>
+              <li>Open the completed run — the per-class table shows score threshold, min area/side and NMS IoU with TP/FN/FP plus image-level underkill/overkill</li>
+              <li>Use <strong>Auto-suggest</strong> to pick the highest threshold within an underkill budget, compare against the deployment baseline (draw_threshold), and inspect underkill/overkill sample images with GT + detection overlays</li>
+              <li>Save results as <strong>Reports</strong> or export JSON/CSV — these are analysis-only and never affect deployment or inference</li>
+            </ol>
+          </div>
+        ),
+      },
     ],
   },
   {

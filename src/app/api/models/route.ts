@@ -14,6 +14,12 @@ export async function GET(request: NextRequest) {
 
     const { searchParams } = new URL(request.url);
     const projectId = searchParams.get("projectId");
+    const q = searchParams.get("q")?.trim() || "";
+    const pageParam = searchParams.get("page");
+    const pageSizeParam = searchParams.get("pageSize");
+    // Paginated listing for the Models page. With no paging params the full
+    // list is returned as before — other pages fetch this route for dropdowns.
+    const paginated = pageParam !== null || pageSizeParam !== null;
 
     // Build where clause with user filter
     const userFilter = buildUserFilter(userId, role, 'userId');
@@ -22,27 +28,38 @@ export async function GET(request: NextRequest) {
     if (projectId) {
       where.projectId = projectId;
     }
+    if (q) {
+      where.name = { contains: q };
+    }
 
-    const models = await db.model.findMany({
-      where,
-      include: {
-        project: {
-          select: {
-            id: true,
-            name: true,
-            framework: true,
-            status: true,
+    const pageSize = Math.max(1, Math.min(100, parseInt(pageSizeParam ?? "", 10) || 10));
+    const page = Math.max(1, parseInt(pageParam ?? "", 10) || 1);
+
+    const [models, total] = await Promise.all([
+      db.model.findMany({
+        where,
+        include: {
+          project: {
+            select: {
+              id: true,
+              name: true,
+              framework: true,
+              status: true,
+            },
           },
         },
-      },
-      orderBy: {
-        createdAt: "desc",
-      },
-    });
+        orderBy: {
+          createdAt: "desc",
+        },
+        ...(paginated ? { skip: (page - 1) * pageSize, take: pageSize } : {}),
+      }),
+      paginated ? db.model.count({ where }) : Promise.resolve(-1),
+    ]);
 
     return NextResponse.json({
       success: true,
       data: models,
+      ...(paginated ? { total, page, pageSize } : {}),
     });
   } catch (error) {
     console.error("Error fetching models:", error);

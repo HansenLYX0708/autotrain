@@ -3,8 +3,9 @@ import { db } from '@/lib/db';
 import { requireAuth } from '@/lib/auth';
 import * as fs from 'fs';
 import * as path from 'path';
-import { deflateSync } from 'zlib';
-import { getSegColorMap, type RGB } from '@/lib/seg-colors';
+import { getSegColorMap } from '@/lib/seg-colors';
+import { encodePalettedPng } from '@/lib/paletted-png';
+import { fillPolygon } from '@/lib/segmentation-annotations';
 import { buildImageIndex, parseLabelmeJson, resolveLabelmeImage } from '@/lib/labelme-images';
 import { localizationConversionError } from '@/lib/localization-annotations';
 
@@ -71,93 +72,6 @@ function sanitizeFilename(name: string): string {
   return `${clean || 'image'}${ext}`;
 }
 
-// ---- Paletted PNG writer -------------------------------------------------
-//
-// sharp does not support writing fixed-palette PNGs (its `palette: true`
-// quantizes adaptively with dithering, which would scramble class ids), and
-// pngjs's writer is limited to color types 0/2/4/6 (no indexed). We assemble
-// the PNG file directly: signature + IHDR + PLTE + IDAT (deflate) + IEND.
-// This is small, standard, and yields a paletted PNG that every image viewer
-// and PIL/OpenCV/PaddleSeg can decode.
-
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
-
-function crc32(buf: Buffer): number {
-  let c = 0xFFFFFFFF;
-  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
-  return (c ^ 0xFFFFFFFF) >>> 0;
-}
-
-function pngChunk(type: string, data: Buffer): Buffer {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const typeBuf = Buffer.from(type, 'ascii');
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
-  return Buffer.concat([len, typeBuf, data, crcBuf]);
-}
-
-/**
- * Write an 8-bit paletted PNG. `indexed[y*width + x]` is the palette index
- * (== class id) for that pixel. `palette` supplies RGB triples; index i
- * receives palette[i]. Missing entries render as black.
- */
-function writePalettedPng(
-  filePath: string,
-  width: number,
-  height: number,
-  indexed: Uint8Array,
-  palette: RGB[],
-): void {
-  const signature = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8;  // bit depth
-  ihdr[9] = 3;  // color type: indexed
-  ihdr[10] = 0; // compression: deflate
-  ihdr[11] = 0; // filter: adaptive (we use type 0 = None per row)
-  ihdr[12] = 0; // interlace: none
-
-  // PLTE: exactly 3 * paletteSize bytes; PaddleSeg / PIL only need palette
-  // to be at least (max class id + 1) long. Cap at 256 (PNG spec limit).
-  const paletteSize = Math.min(256, palette.length);
-  const plte = Buffer.alloc(paletteSize * 3);
-  for (let i = 0; i < paletteSize; i++) {
-    const c = palette[i];
-    plte[i * 3] = c[0] & 0xFF;
-    plte[i * 3 + 1] = c[1] & 0xFF;
-    plte[i * 3 + 2] = c[2] & 0xFF;
-  }
-
-  // IDAT scanlines: each row prefixed with a filter-type byte (0 = None).
-  const raw = Buffer.alloc(height * (width + 1));
-  for (let y = 0; y < height; y++) {
-    const rowStart = y * (width + 1);
-    raw[rowStart] = 0;
-    raw.set(indexed.subarray(y * width, (y + 1) * width), rowStart + 1);
-  }
-  const idat = deflateSync(raw, { level: 9 });
-
-  const png = Buffer.concat([
-    signature,
-    pngChunk('IHDR', ihdr),
-    pngChunk('PLTE', plte),
-    pngChunk('IDAT', idat),
-    pngChunk('IEND', Buffer.alloc(0)),
-  ]);
-  fs.writeFileSync(filePath, png);
-}
-
 function getFolderSize(folderPath: string): number {
   if (!fs.existsSync(folderPath)) return 0;
   const stat = fs.statSync(folderPath);
@@ -169,59 +83,6 @@ function getFolderSize(folderPath: string): number {
     total += s.isDirectory() ? getFolderSize(p) : s.size;
   }
   return total;
-}
-
-/**
- * Even-odd scanline polygon fill. Writes `classId` into `buffer` for every
- * pixel whose center (x+0.5, y+0.5) lies inside the polygon defined by
- * `points`. Later polygons overwrite earlier ones, so shape order in the
- * labelme JSON acts as z-order (matches the user's confirmed convention).
- */
-function fillPolygon(
-  buffer: Uint8Array,
-  width: number,
-  height: number,
-  points: number[][],
-  classId: number,
-): void {
-  const n = points.length;
-  if (n < 3) return;
-
-  let yMin = Infinity;
-  let yMax = -Infinity;
-  for (const p of points) {
-    if (p[1] < yMin) yMin = p[1];
-    if (p[1] > yMax) yMax = p[1];
-  }
-  const yStart = Math.max(0, Math.floor(yMin));
-  const yEnd = Math.min(height - 1, Math.ceil(yMax));
-
-  for (let y = yStart; y <= yEnd; y++) {
-    const scanY = y + 0.5;
-    const xs: number[] = [];
-    for (let i = 0; i < n; i++) {
-      const x1 = points[i][0];
-      const y1 = points[i][1];
-      const x2 = points[(i + 1) % n][0];
-      const y2 = points[(i + 1) % n][1];
-      // Half-open interval [min(y1,y2), max(y1,y2)) avoids double-counting
-      // vertices and handles horizontal edges cleanly.
-      if ((y1 <= scanY && scanY < y2) || (y2 <= scanY && scanY < y1)) {
-        const t = (scanY - y1) / (y2 - y1);
-        xs.push(x1 + t * (x2 - x1));
-      }
-    }
-    if (xs.length < 2) continue;
-    xs.sort((a, b) => a - b);
-    const rowOffset = y * width;
-    for (let k = 0; k + 1 < xs.length; k += 2) {
-      const xStart = Math.max(0, Math.ceil(xs[k] - 0.5));
-      const xEnd = Math.min(width - 1, Math.floor(xs[k + 1] - 0.5));
-      for (let x = xStart; x <= xEnd; x++) {
-        buffer[rowOffset + x] = classId;
-      }
-    }
-  }
 }
 
 export async function POST(request: NextRequest) {
@@ -473,7 +334,7 @@ export async function POST(request: NextRequest) {
 
       const maskName = `${path.basename(safeName, path.extname(safeName))}.png`;
       const destMaskPath = path.join(outMasksDir, maskName);
-      writePalettedPng(destMaskPath, w, h, maskBuf, palette);
+      fs.writeFileSync(destMaskPath, encodePalettedPng(w, h, maskBuf, palette));
 
       // Paths in list files are relative to the PaddleSeg `dataset_root`
       // (which the Import Dataset flow should set to `.../PaddleSeg/{name}/data`).

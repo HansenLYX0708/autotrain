@@ -181,6 +181,40 @@ export function aabbFromObject(
   return width >= 1 && height >= 1 ? { x, y, width, height } : null
 }
 
+/**
+ * Apply a structured template edit produced by the template editor.
+ * `labels`/`keypoints` rows carry `{ name, from }` where `from` is the row's
+ * index in the current template (null = added). Renames rewrite annotations
+ * in place; deleted names drop the objects / keypoints that used them.
+ * `reviewed` is cleared only where something was actually removed, plus every
+ * image holding an object when keypoints were added (new points to fill in).
+ */
+export function applyTemplate(
+  project: AnnotationProject,
+  labels: { name: string; from: number | null }[],
+  keypoints: { name: string; from: number | null }[],
+): AnnotationProject {
+  const labelMap = new Map<string, string>()
+  labels.forEach(row => { if (row.from !== null && project.labels[row.from] !== undefined) labelMap.set(project.labels[row.from], row.name) })
+  const keyMap = new Map<string, string>()
+  keypoints.forEach(row => { if (row.from !== null && project.keypointNames[row.from] !== undefined) keyMap.set(project.keypointNames[row.from], row.name) })
+  const addedKeypoints = keypoints.some(row => row.from === null)
+  const images = project.images.map(image => {
+    let removed = false
+    const objects = image.objects.flatMap(object => {
+      if (!labelMap.has(object.label)) { removed = true; return [] }
+      const keypoints2 = Object.fromEntries(Object.entries(object.keypoints).flatMap(([key, point]) => {
+        const renamed = keyMap.get(key)
+        if (renamed === undefined) { removed = true; return [] }
+        return [[renamed, point]]
+      }))
+      return [{ ...object, label: labelMap.get(object.label)!, keypoints: keypoints2 }]
+    })
+    return { ...image, objects, reviewed: image.reviewed && !removed && !(addedKeypoints && objects.length > 0) }
+  })
+  return { ...project, labels: labels.map(row => row.name), keypointNames: keypoints.map(row => row.name), images }
+}
+
 export function insideImage(p: Point, image: Pick<AnnotationImage, 'width' | 'height'>): boolean {
   return p.x >= -1e-6 && p.y >= -1e-6 && p.x <= image.width + 1e-6 && p.y <= image.height + 1e-6
 }

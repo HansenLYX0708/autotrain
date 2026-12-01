@@ -702,7 +702,9 @@ export function ValidationPage() {
       const response = await fetch('/api/validation-jobs?limit=50')
       if (response.ok) {
         const data = await response.json()
-        setValidationJobs(data.data)
+        // Threshold-analysis jobs have their own page; their resultJson is a
+        // snapshot descriptor this result renderer would misread.
+        setValidationJobs((data.data ?? []).filter((j: ValidationJob) => j.type !== 'analysis'))
       }
     } catch (error) {
       console.error('Failed to fetch validation jobs:', error)

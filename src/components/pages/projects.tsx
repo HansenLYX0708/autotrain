@@ -51,14 +51,7 @@ import {
   Cpu,
   Calendar,
 } from 'lucide-react'
-import {
-  Pagination,
-  PaginationContent,
-  PaginationItem,
-  PaginationLink,
-  PaginationNext,
-  PaginationPrevious,
-} from '@/components/ui/pagination'
+import { ListPagination } from '@/components/list-pagination'
 import { toast } from '@/hooks/use-toast'
 
 interface Project {
@@ -81,7 +74,6 @@ export function ProjectsPage() {
   const [projects, setProjects] = useState<Project[]>([])
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
-  const [view, setView] = useState<'recent' | 'all'>('recent')
   const [page, setPage] = useState(1)
   const [searchInput, setSearchInput] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
@@ -102,26 +94,22 @@ export function ProjectsPage() {
     return () => clearTimeout(timer)
   }, [searchInput])
 
-  // A new view or query always starts on page 1.
+  // A new query always starts on page 1.
   useEffect(() => {
     setPage(1)
-  }, [view, searchQuery])
+  }, [searchQuery])
 
   useEffect(() => {
     void fetchProjects()
-  }, [view, page, searchQuery])
+  }, [page, searchQuery])
 
   const fetchProjects = async () => {
     setLoading(true)
     try {
       const params = new URLSearchParams()
       if (searchQuery) params.set('q', searchQuery)
-      if (view === 'recent') {
-        params.set('limit', '5')
-      } else {
-        params.set('page', String(page))
-        params.set('pageSize', String(PAGE_SIZE))
-      }
+      params.set('page', String(page))
+      params.set('pageSize', String(PAGE_SIZE))
       const response = await fetch(`/api/projects?${params}`)
       if (response.ok) {
         const data = await response.json()
@@ -130,7 +118,7 @@ export function ProjectsPage() {
         // If the current page no longer exists (deletes/shrinking results), step back.
         const pageSize = data.pageSize || PAGE_SIZE
         const lastPage = Math.max(1, Math.ceil((data.total ?? 0) / pageSize))
-        if (view === 'all' && page > lastPage) setPage(lastPage)
+        if (page > lastPage) setPage(lastPage)
       }
     } catch (error) {
       console.error('Failed to fetch projects:', error)
@@ -213,8 +201,8 @@ export function ProjectsPage() {
   }
 
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
-  const rangeStart = projects.length === 0 ? 0 : (view === 'all' ? (page - 1) * PAGE_SIZE + 1 : 1)
-  const rangeEnd = view === 'all' ? (page - 1) * PAGE_SIZE + projects.length : projects.length
+  const rangeStart = projects.length === 0 ? 0 : (page - 1) * PAGE_SIZE + 1
+  const rangeEnd = (page - 1) * PAGE_SIZE + projects.length
 
   return (
     <div className="space-y-6">
@@ -352,7 +340,7 @@ export function ProjectsPage() {
         </Dialog>
       </div>
 
-      {/* Search + view toggle */}
+      {/* Search */}
       <div className="flex flex-wrap items-center gap-4">
         <div className="relative flex-1 max-w-md">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
@@ -363,23 +351,9 @@ export function ProjectsPage() {
             className="pl-9"
           />
         </div>
-        <div className="flex items-center gap-1 rounded-md border p-1">
-          {(['recent', 'all'] as const).map((value) => (
-            <Button
-              key={value}
-              size="sm"
-              variant={view === value ? 'default' : 'ghost'}
-              onClick={() => setView(value)}
-            >
-              {value === 'recent' ? 'Recent 5' : 'All projects'}
-            </Button>
-          ))}
-        </div>
         {!loading && (
           <p className="text-sm text-muted-foreground ml-auto">
-            {view === 'recent' && !searchQuery
-              ? `Showing ${projects.length} most recent of ${total}`
-              : `Showing ${rangeStart}–${rangeEnd} of ${total}`}
+            {`Showing ${rangeStart}–${rangeEnd} of ${total}`}
           </p>
         )}
       </div>
@@ -405,7 +379,7 @@ export function ProjectsPage() {
             <FolderKanban className="w-12 h-12 text-muted-foreground mb-4" />
             <h3 className="text-lg font-medium">No projects found</h3>
             <p className="text-sm text-muted-foreground mt-1">
-              {searchQuery ? 'Try a different search term' : view === 'recent' ? 'Create your first project to get started' : 'No projects on this page'}
+              {searchQuery ? 'Try a different search term' : 'Create your first project to get started'}
             </p>
           </CardContent>
         </Card>
@@ -476,50 +450,7 @@ export function ProjectsPage() {
         </div>
       )}
 
-      {/* Pagination — only meaningful in "All projects" mode */}
-      {!loading && view === 'all' && total > 0 && pageCount > 1 && (
-        <Pagination>
-          <PaginationContent>
-            <PaginationItem>
-              <PaginationPrevious
-                aria-disabled={page <= 1}
-                className={page <= 1 ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
-                onClick={(e) => { e.preventDefault(); if (page > 1) setPage(page - 1) }}
-              />
-            </PaginationItem>
-            {Array.from({ length: pageCount }, (_, i) => i + 1)
-              .filter((n) => n === 1 || n === pageCount || Math.abs(n - page) <= 1 || (page <= 3 && n <= 4) || (page >= pageCount - 2 && n >= pageCount - 3))
-              .reduce<(number | 'ellipsis')[]>((acc, n) => {
-                const prev = acc[acc.length - 1]
-                if (typeof prev === 'number' && n - prev > 1) acc.push('ellipsis')
-                acc.push(n)
-                return acc
-              }, [])
-              .map((item, i) => (
-                <PaginationItem key={`${item}-${i}`}>
-                  {item === 'ellipsis' ? (
-                    <PaginationLink className="pointer-events-none">…</PaginationLink>
-                  ) : (
-                    <PaginationLink
-                      href="#"
-                      isActive={item === page}
-                      onClick={(e) => { e.preventDefault(); setPage(item) }}
-                    >
-                      {item}
-                    </PaginationLink>
-                  )}
-                </PaginationItem>
-              ))}
-            <PaginationItem>
-              <PaginationNext
-                aria-disabled={page >= pageCount}
-                className={page >= pageCount ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
-                onClick={(e) => { e.preventDefault(); if (page < pageCount) setPage(page + 1) }}
-              />
-            </PaginationItem>
-          </PaginationContent>
-        </Pagination>
-      )}
+      {!loading && <ListPagination page={page} pageCount={pageCount} onPageChange={setPage} />}
     </div>
   )
 }

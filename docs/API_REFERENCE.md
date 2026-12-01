@@ -1,6 +1,6 @@
 # REST 接口参考
 
-共 54 个路由文件，全部位于 `src/app/api/**/route.ts`，均运行在 Node runtime（会访问文件系统与子进程）。
+路由文件位于 `src/app/api/**/route.ts`，均运行在 Node runtime（会访问文件系统与子进程）。
 
 ## 通用约定
 
@@ -121,6 +121,10 @@
 `{userDatabasePath}/{ownerUsername}/{datasetDir}` 解析为绝对路径；绝对路径原样返回。
 `GET /api/datasets/[id]` 同样返回这两个字段。
 
+- 无 `page` / `pageSize` 参数时返回全部行，响应 `{success,data}`（供各页面下拉框使用）。
+- 带 `page`（1 起）或 `pageSize`（1–100，默认 10）时分页，响应 `{success,data,total,page,pageSize}`。
+- `q`：按名称包含匹配；分页与否均可用。
+
 ### `POST /api/datasets`
 
 **登录**。创建数据集记录。body 字段：
@@ -204,6 +208,7 @@ AnomalyFolder 的名称会被 slug 化（anomalib 用 datamodule `name` 拼结�
 - 路径含 `..` 返回 403（仅此一道防线）
 - TIFF/TIF 一律转码为 PNG（浏览器不显示 TIFF）
 - `colorize=1` 且源图解码为**单通道**时，按 `src/lib/seg-colors.ts` 的 VOC 调色板把 class id 映射成伪彩色 PNG；多通道输入原样返回，以便已有的 PaddleSeg 伪彩色掩码继续可用
+- `thumb=<px>`（32–1024）返回等比缩小的 JPEG（q80，`fit:inside`，不放大），用于相似图片网格等缩略图场景
 
 ### `POST /api/datasets/labelme-to-coco`
 
@@ -227,7 +232,9 @@ AnomalyFolder 的名称会被 slug 化（anomalib 用 datamodule `name` 拼结�
 
 ### `GET /api/models?projectId=<id>`
 
-**登录**。模型配置列表。
+**登录**。模型配置列表。分页参数与 `GET /api/datasets` 相同：无 `page` / `pageSize` 时
+返回全部 `{success,data}`；带参数时 `{success,data,total,page,pageSize}`（pageSize 1–100，
+默认 10）；`q` 按名称包含匹配。
 
 ### `POST /api/models`
 
@@ -266,7 +273,10 @@ AnomalyFolder 的名称会被 slug 化（anomalib 用 datamodule `name` 拼结�
 
 ### `GET /api/training-configs?projectId=<id>&page=1&limit=<n>`
 
-**登录**。分页列表。
+**登录**。训练配置列表。仅当带 `page` / `limit` / `pageSize`（`pageSize` 是 `limit` 的
+别名，1–100，默认 10）之一时才分页；无分页参数时返回全部行（供各页面下拉框使用）。
+`q` 按名称包含匹配。返回 `{ data, total, page, pageSize, pagination: { page, limit, total, totalPages } }`；
+不分页时 `pagination` 为 `{ page: 1, limit: 行数, total: 行数, totalPages: 1 }`。
 
 ### `POST /api/training-configs`
 
@@ -386,6 +396,20 @@ GET 的 `kind=eval` 参数只返回带检测、分割或异常检测验证指标
 
 按 `FRAMEWORK_META.checkpointLayout` 列举检查点（`flat` 扫 `save_dir` 下的权重文件，`nested` 找 `best_model/<weightFile>`），返回文件名、大小、修改时间。
 
+### `GET | POST | DELETE /api/checkpoints/analysis`
+
+**admin**。未登录 401，普通用户 403。支持 PaddleDetection / TorchDet。
+
+- `GET ?jobId=`：返回 `{checkpoints, history}`。检查点名称由服务端枚举产生，不能提交任意文件路径；历史为此任务最近 50 条记录。
+- `POST`：`{jobId, checkpoint, action:'inspect'|'kernel'|'taylor'|'ablate'|'optimize', device?:'cpu'|'gpu', target?, moduleSweep?, factors?, calibrationSamples?}`，返回任务元数据（202）。`checkpoint` 必须匹配 GET 返回的 `name`；拒绝正在训练的任务。GPU 指设备 0。
+- `target`：`{group:'backbone'|'neck'|'head'}` 或 `{layer, outputChannel?, inputChannel?}`；单核查看要求 layer，通道索引由 Python 按实际形状校验。`inputChannel` 要求同时提供 `outputChannel`。`moduleSweep:true` 只用于 `ablate`，逐个消融已识别模块。
+- `optimize` 需要 1–5 个 `factors`（0–2，不含 1）。每次恢复原始状态，只有 mAP 提升超过 `1e-6` 才保存当前最佳独立候选，原权重不写入。
+- `taylor` 仅支持 TorchDet，不需要 target；`calibrationSamples` 为 1–64 的整数，默认 16。报告含实际样本数、imageIds、平均检测损失及模块/层/输出通道的 `mean(abs(sum(w*grad)))` 敏感度。没有梯度的层 score 为 null。固定 BN 统计和 dropout，无优化器更新。
+- `GET ?taskId=`：返回状态、末尾日志；完成后带 `report`（源 SHA256、逐层统计/核值或基线和干预后的 COCO 指标、候选路径）。
+- `DELETE ?taskId=`：终止运行中的分析。全应用同时仅允许一个分析；超时两小时。重启后未完成状态转 failed。
+
+详细存储布局、指标解释、支持限制见 [CHECKPOINT_ANALYSIS.md](CHECKPOINT_ANALYSIS.md)。
+
 ### `POST /api/checkpoints/export`
 
 **登录**。body：`jobId`, `checkpointPath`, `checkpointName`, `configPath`（可选）, `outputDir`（可选）, `format`。用 argv 数组调用框架的 export 脚本。框架没有 export 入口、框架路径未配置、或该框架没有可用 Python 环境时返回 400。
@@ -400,25 +424,34 @@ GET 的 `kind=eval` 参数只返回带检测、分割或异常检测验证指标
 
 ### `GET /api/validation-jobs?projectId=&status=&type=`
 
-**登录**。验证任务列表（含项目信息）。
+**登录**。验证任务列表（含项目信息）。普通用户列表排除 `type: analysis`；明确请求 `type=analysis` 需要 **admin**。
 
 ### `POST /api/validation-jobs`
 
-**登录**。创建并可选立即执行。
+**登录**。创建并可选立即执行。`type: analysis` 需要 **admin**。
 
-body：`projectId`（必填）, `name`（必填）, `type`（`eval` \| `infer`，默认 `eval`）, `trainingJobId`, `configPath`, `weightsPath`, `datasetPath`, `inferInputPath`, `inferOutputPath`, `customCommand`, `runImmediately`。
+body：`projectId`（必填）, `name`（必填）, `type`（`eval` \| `infer` \| `analysis`，默认 `eval`）, `trainingJobId`, `configPath`, `weightsPath`, `datasetPath`, `inferInputPath`, `inferOutputPath`, `customCommand`, `runImmediately`。
 
 - 不传 `customCommand` 时由 `buildEvalCommand` / `buildInferCommand` 生成（与 UI 预览同源）。
 - `runImmediately: true` 时用 **argv 数组** spawn（带空格的路径无需引号），`cwd` 为框架仓库，`PYTHONPATH` 指向该目录。
 - **PaddleSeg + infer + TIFF 输入**会先透明转成 PNG 放进 `_input_staging`，再喂给 `predict.py`（PaddleSeg 的 `get_image_list()` 只认 JPEG/JPG/BMP/PNG）。TorchSeg 不需要。
 - 结果图片扫描**递归一层**（分割结果写在 `added_prediction/`、`pseudo_color_prediction/` 子目录），跳过 `_input_staging`。
 - 异常检测的 EVAL 行按 `key: value` 通配解析；推理额外读 `scores.json`，缺失或损坏时忽略而不是判失败。
+- `type: 'analysis'`（阈值分析，**仅 PaddleDetection**）：要求 `configPath` 指向合并配置且 `metric: COCO`；可选 `analysisAnnoPath` + `analysisImageDir`（必须成对提供，且 anno 类别 id+name 顺序与训练评估集一致，否则 400）。命令由 `buildAnalysisCommand` 生成（`tools/eval.py --output_eval <dir>`，强制 `EvalDataset.allow_empty=true`）。输出目录 `<save_dir>/analysis/<jobId>`（无 save_dir 时回退 `<repo>/output/analysis/<jobId>`）。进程退出后把 `bbox.json` + eval anno 合并成 `analysis.json` 快照；`resultJson` 写入 `{taskKind:'det-analysis', imageCount, ng/okImageCount, gt/detCount, effective, coco, reports:[]}`。快照生成失败 → 任务判 failed。
 
 失败原因写进 `outputLog`（本表**没有** `errorMessage` 列）。
 
+### `GET /api/validation-jobs/[id]/analysis`
+
+**admin + 归属查询**。返回该 analysis 任务的 `analysis.json` 快照原文（GT、全部检出、effective params）。任务非 analysis / 未完成 / 文件缺失均 404。
+
+### `POST | DELETE /api/validation-jobs/[id]/analysis/reports`
+
+**admin + 归属查询**。`POST` body：`{name, notes?, matchIou, drawThreshold, params: Record<catId, {scoreThreshold,minArea,minSide,nmsIou}>, summary?}`——校验数值范围后追加到 `resultJson.reports`（返回新报告，201）。`DELETE ?reportId=` 删除一条。报告纯属分析结果，不作用于部署/推理/导出。
+
 ### `GET | PUT | DELETE /api/validation-jobs/[id]`
 
-**归属**。`PUT` 可更新 `name`, `type`, `status`, `configPath`, `weightsPath`, `datasetPath`, `inferInputPath`, `inferOutputPath`, `resultJson`, `resultPath`, `outputLog`, `startedAt`, `completedAt`。
+**归属**。analysis 类型任务的读取、修改、删除，以及把任务改为 analysis 均要求 **admin**。`PUT` 可更新 `name`, `type`, `status`, `configPath`, `weightsPath`, `datasetPath`, `inferInputPath`, `inferOutputPath`, `resultJson`, `resultPath`, `outputLog`, `startedAt`, `completedAt`。
 
 ---
 
@@ -525,11 +558,12 @@ body：`projectId`（必填）, `name`（必填）, `type`（`eval` \| `infer`�
 
 **管理员**。新的完整标注项目接口，只访问当前管理员自己的文件。
 
-- `POST`：body 为 `autotrain-localization` v1 项目（`id` UUID、`name`、`labels`、`keypointNames`、`images`）。验证结构、重复实例/图片、类别与点位引用；允许未完成草稿。返回 `{success:true,data:{id}}`。无效数据返回 400，大于 20 MB 返回 413。
-- 保存路径：`annotations/{userId}/projects/{id}.json`，先写临时文件再原子替换。项目含旋转框、实例关键点、可见性、采集批次、划分和确认状态，不含原图，不修改数据库。每次保存同时把集合标记为 active 并重置自动归档计时（保存已归档集合会重新激活它）。
+- `POST`：body 为 `autotrain-localization` v1 项目（`id` UUID、`name`、`labels`、`keypointNames`、`images`）或 `autotrain-segmentation` v1 项目（`classes` 首项必须 `_background_`、2–255 个、`images`）。按 `format` 分派校验；允许未完成草稿。返回 `{success:true,data:{id}}`。无效数据返回 400，大于 20 MB 返回 413。
+- 保存路径：`annotations/{userId}/projects/{id}.json`，先写临时文件再原子替换。项目含旋转框、实例关键点、可见性、采集批次、划分和确认状态（分割集合为类模板 + 图片记录），不含原图，不修改数据库。每次保存同时把集合标记为 active 并重置自动归档计时（保存已归档集合会重新激活它）。
+- 分割集合的像素掩码存于同目录 `<id>.masks/<sha1(image.name)>.png`（8 位调色板 PNG，调色板索引 == 类别 id，255 = `__ignore__`）。列举/删除/改名/上传图片对两种格式一致；删除集合同时删除掩码目录。
 - 生命周期元数据存于同目录的 `<id>.meta.json` 边车文件（`src/lib/annotation-store.ts`）：`{status, activeSince, archivedAt?, archivedReason?: 'auto'|'manual', createdAt}`。无边车文件视为 active，`activeSince`/`createdAt` 取项目文件 mtime/birthtime——因此早于 7 天的历史集合在首次列举时自动归档（有意行为）。懒归档在 list/get 时应用并持久化。`ARCHIVE_AFTER_DAYS = 7`，自**最后一次保存**起算。
-- `GET ?status=active|archived|all&q=`（默认 `active`，数据集导入对话框和编辑器「打开已保存项目」只见 active）：返回 `{success:true,data:[{id,name,images,reviewedImages,instances,labels,status,activeSince,archiveAt,archivedAt,archivedReason,createdAt,modified,imageFolder?,imagesRoot?}]}`，`archiveAt` 仅 active 时返回（activeSince+7d）。`imageFolder` 为 meta 边车中记录的相对图片目录（`annotation/<上传目录>/<所选顶层目录>`），`imagesRoot` 为其解析后的绝对路径（`userDatabasePath/<username>/annotation/<imageFolder>`，需经 `isInside` 校验）。
-- `GET ?id=<UUID>`：返回 `{success:true, data: 完整项目, meta: {imageFolder, imagesRoot}}`，归档集合也可读取；非法 ID 返回 400，不存在/非本人项目返回 404。
+- `GET ?status=active|archived|all&q=`（默认 `active`，数据集导入对话框和编辑器「打开已保存项目」只见 active）：返回 `{success:true,data:[{id,name,kind,images,reviewedImages,instances,labels,status,activeSince,archiveAt,archivedAt,archivedReason,createdAt,modified,imageFolder?,imagesRoot?}]}`，`archiveAt` 仅 active 时返回（activeSince+7d）。`kind` 为 `localization` / `segmentation`；分割集合的 `instances` 为掩码文件数、`labels` 为前景类数（classes.length−1）。`imageFolder` 为 meta 边车中记录的相对图片目录（`annotation/<上传目录>/<所选顶层目录>`），`imagesRoot` 为其解析后的绝对路径（`userDatabasePath/<username>/annotation/<imageFolder>`，需经 `isInside` 校验）。
+- `GET ?id=<UUID>`：返回 `{success:true, data: 完整项目, meta: {imageFolder, imagesRoot}}`；分割集合的 meta 另含 `maskNames`（已有掩码的图片名列表）。归档集合也可读取；非法 ID 返回 400，不存在/非本人项目返回 404。
 
 ### `PATCH | DELETE /api/annotation/projects/[id]`
 
@@ -544,6 +578,22 @@ body：`projectId`（必填）, `name`（必填）, `type`（`eval` \| `infer`�
 
 - 无参数：`{success, data: {imagesRoot, names[]}}` —— 项目图片名中实际存在于 imagesRoot 下的列表。
 - `?name=<image.name>`：返回图片字节（按扩展名给 Content-Type，`isInside` 校验，越界/不存在返回 404）。
+
+### `GET | PUT | DELETE /api/annotation/projects/[id]/masks`
+
+**管理员**，仅 `autotrain-segmentation` 集合；`name` 必须是项目自身的图片名。
+
+- `GET ?name=`：无掩码返回 404；否则解码存储 PNG 并返回原始标签字节（`application/octet-stream` + `X-Mask-Width`/`X-Mask-Height` 头）。
+- `PUT ?name=`：body 为 w×h 原始标签字节（`X-Mask-Encoding: gzip` 表示 gzip 压缩）。校验长度等于图片记录的 w×h、每个值 < classes.length 或 == 255（否则 400 列出非法 id）。原子写入（临时文件+改名）调色板 PNG，并刷新集合 `activeSince`。
+- `DELETE ?name=`：删除该图的掩码。
+
+### `POST /api/annotation/projects/[id]/masks/import`
+
+**管理员**。multipart：`files[]` 掩码文件 + `names`（JSON 数组，每个文件对应的项目图片名，客户端按文件名主干匹配）+ `overwrite`（'1'/'0'）+ 可选 `sourceClasses`（JSON 字符串数组，源模板类别名；给出时按**名字**把 id 重映射到项目类别，源中缺失的名字拒绝该文件）。尺寸必须等于图片记录。成功导入的图片在项目中标记 `reviewed:false, source:'imported'`，路由会改写并保存项目 JSON。返回 `{imported, skipped, rejected}`（napari 报告措辞）。
+
+### `POST /api/annotation/projects/[id]/template`
+
+**管理员**。body `{classes: string[], remap: number[256]}`：按 segProjectSchema 校验新类别表，把每个已存掩码经 remap 重写（解码→重映射→编码，逐文件原子），然后保存新类别的项目。用于模板改动涉及重排/删除类别时；纯改名/追加可传恒等 remap。返回更新后的项目。
 
 Labelme→COCO、Labelme→PaddleSeg、合并 Labelme 到 COCO 三个旧转换接口遇到 `point` 或 `flags.autotrain_obb=true` 时返回 400，提示使用定位数据准备工具，避免悄悄丢失关键点/方向监督。
 
@@ -588,6 +638,17 @@ Labelme→COCO、Labelme→PaddleSeg、合并 Labelme 到 COCO 三个旧转换�
 
 返回 `{success,data}`。预览包含 `report`（保留/排除图片、类别、实例、分组、错误和 SHA256 版本）；正式提交还返回 `project`、`dataset`，以及 `model`、`trainingConfig`（`createConfigs=dataset` 时为 `null`）。只导入已确认（`reviewed`）且有实例的图片；无实例图片计入 `emptyImages`，有实例但未确认的图片计入 `unreviewedImages`，两者合并为 `excludedImages`。Pose 漏点、数据泄漏和错误几何会阻止导入。成功后可直接创建系统训练任务。
 
+### `POST /api/datasets/import-segmentation`
+
+管理员专用，只读取当前用户保存的 `autotrain-segmentation` 集合。JSON 参数：
+
+- `annotationProjectId`：集合 UUID（须 active）；`imagesRoot`：原图绝对目录；`name`：数据集名；`framework`：`PaddleSeg` / `TorchSeg`。
+- `onlyReviewed`（默认 true）：只导入已确认图片；入选条件 = 已存掩码（且按要求 reviewed）。
+- `splitMode`：`random`（默认，group 感知的种子随机划分，同 `group` 不拆分、空 `group` 为独立单元，>1 单元时 train/val 均不为空）或 `existing`（用图片保存的划分，入选但未分配的图片列为错误；`test` 划分写入 `test.txt`）。`trainRatio`（0.5–0.95，默认 0.8）、`seed`（默认 0）。
+- `createConfigs`（默认 `dataset`）：`dataset` 只建项目 + 数据集配置；`all` 同 import-localization 再建模型 + 训练参数。`preview`（默认 true）+ `sourceRevision` 语义与 import-localization 相同。
+- 输出 `{userDatabasePath}/{username}/PaddleSeg/<slug>-<8hex>/data/`：临时目录 + 原子改名、失败清理；`JPEGImages/<sanitize 后文件名>`（自 imagesRoot 复制，`isInside` 校验）、`Annotations/<stem>.png`（复制已存掩码）、`train.txt`/`val.txt`/`test.txt`、`class_names.txt`（首行 `_background_`）、`autotrain_template.json`（`{format:'autotrain-template',version:1,classes,ignoreIndex:255,sourceSet}`）、`import-report.json`。
+- 预览报告：sourceImages、includedImages、excluded（noMask / unreviewed）、各 split 数、各类别像素统计（忽略像素单独计）、numClasses、缺失源图（计入 errors）、errors。
+
 ### `POST /api/datasets/merge`
 
 **登录**。合并 ≥2 个同格式、同框架的数据集为**新**数据集（源不修改）。body：`action`（`preview` / `merge`）、`datasetIds`（≥2，顺序即类别顺序）、`name`、`projectId`（默认第一个源的项目，须同框架）、`allowClassMismatch?`。用户只能合并自己的数据集（admin 不限，但所有源须属同一用户）。规则：文件名加 `源名__` 前缀；各源保留自己的 train/val/test 划分；COCO/OBB 类别按名合并（不同需 `allowClassMismatch`），PaddleSeg `class_names.txt`、Pose `keypointNames` 必须一致；跨源相同内容文件（SHA256）阻止合并；OBB/Pose 走 Python `prepare` 生成，目标目录先写临时目录再原子改名，写 `merge-report.json`。`maxDuration: 600`。
@@ -609,5 +670,30 @@ Labelme→COCO、Labelme→PaddleSeg、合并 Labelme 到 COCO 三个旧转换�
 ### 定位模型导出约定
 
 `POST /api/checkpoints/export` 对 TorchOBB / TorchPose 支持 `format: "onnx" | "torchscript"`，默认 ONNX；使用任务冻结的合并配置，要求检查点位于该任务目录。输出按检查点隔离于 `<job.outputDir>/export_model/<checkpoint>/<obb|pose>_<format>/`。`exportedFiles` 只返回本次请求格式的模型包，避免下载到旧格式或其他检查点的结果。模型包包含权重/计算图、类别与点位 schema、预处理和后处理说明；下载接口按目录打包 ZIP。
+
+### `GET /api/datasets/analysis?datasetId=<id>`
+
+**admin**。对 COCO 检测数据集（`format === 'COCO'` 且 `isDetection(project.framework)`，否则 400「COCO detection datasets only」）做分布分析。返回 `{dataset, train: SplitAnalysis, val: SplitAnalysis|null, comparison, recommendations}`：每类实例/图片/占比、边长与长宽比分位数、COCO size bucket、贴边率、侧长/相对侧长/长宽比直方图（含 per-class 分解）、16×16 位置热力图、w×h 散点（≤2000 点）、类别共现矩阵、数据问题清单（missing_file、invalid_bbox、out_of_bounds、tiny_box、duplicate_box、empty_class 等）以及规则化建议（类别不均衡、稀少类、val 缺失类、小目标占比、背景图比例、train/val 分布偏移）。聚合在服务端完成（`src/lib/dataset-analysis.ts`），19k 图片数据集约 0.6s。
+
+### `POST /api/datasets/analysis/similarity` 与 `GET /api/datasets/analysis/similarity?datasetId&method&threshold`
+
+**admin**，同样的 COCO 检测限定。计算 train+val 全部图片的近似重复分组。
+
+- POST `{datasetId, method:'phash'|'cnn', force?}` 启动后台任务（`globalThis.__autotrainSimilarity` 上的内存任务表，键 `datasetId:method`，防 HMR 丢失）；同键运行中重复 POST 只返回当前进度。结果缓存于 `{userDatabasePath}/.autotrain-analysis-cache/<datasetId>/`（phash.json / cnn.json），按标注文件 path+size+mtime 指纹失效，`force:true` 强制重算。
+- `phash`：32×32 灰度 DCT 64-bit 感知哈希（sharp，并发 8），阈值为汉明距离 0–16（默认 6），直接在 Uint32Array 上分组（19k 图约 1s）。
+- `cnn`：调用 `torchtrain/tools/dataset_embed.py`（ResNet50 `fc=Identity`，CUDA fp16/CPU fp32，整图 resize 224 不裁中心），需要任一 `frameworkPythonMappings` 下配置了 torch 环境的框架（TorchDet 等），否则 400 并提示配置；阈值为 cosine 0.85–0.999（默认 0.95）。权重离线兜底顺序：已缓存的 IMAGENET1K_V2/V1 → 已缓存的 FasterRCNN-COCO `backbone.body.*` → 在线下载。嵌入配对每图只保留 topk=30，CNN 组大小受此上限约束。
+- **分组是 leader 制而非传递闭包**：按优先级（val 先、标注数降序、key 升序）遍历，未被吸收的项成为 leader，吸收所有仍游离且与该 leader 相似度达标的项；组 = leader + 被吸收者，成员 score 为与 leader 的距离/相似度（总是有定义）。
+- GET 参数 `annotationAware`（默认 true）：候选并入组前还要标注一致 —— 每类框数相同，且同类框贪心一对一匹配、IoU ≥ 0.5（框按各图自身宽高归一化，尺寸未知用原坐标）；无框图之间视为一致。AOI 整图近似但缺陷不同的样本因此不会被判重复。
+- GET 返回 `{status, processed, total, error, cached, result?}`；`result`（仅 done 时）为阈值处的分组：`{annotationAware, groups（按大小排序、≤500、成员 ≤50）, groupCount, imagesInGroups, crossSplitGroups, suggestedRemoveKeys}`。分组 memo 键包含阈值与 annotationAware；跨 split 组的 keeper 恒为 val 成员（保留基准集、删 train 泄漏），否则取标注数最多者。
+
+### `POST /api/datasets/analysis/optimize` 与 `GET /api/datasets/analysis/optimize?taskId`
+
+**admin**（包括 GET 任务状态），COCO 检测限定。按 Similarity 页选中的 removeKeys + 欠采样/过采样/copy-paste 选项生成一个**新** COCO 数据集（源数据不动），输出目录 `{userRoot}/COCO/<slug>`，布局 `data/train|val` + `data/annotations/instance_{train,val}.json`，并写 `optimize-report.json`（源 sha256、选项、seed、summary、移除与合成清单、warnings）。
+
+- `{action:'preview', datasetId, options}` → 纯函数 `planOptimization` 的摘要（各类 before/after、移除按原因计数、合成数、warnings），不落盘。计划由 seed 决定、确定性可复现。
+- `{action:'sample', ...}` → 把计划中至多 4 张合成图（优先 copy-paste）渲染到 `<cache>/samples/`（覆盖旧样本），返回 `{path, kind, boxes, width, height}`，前端用 `?thumb=` + SVG 叠加框展示。
+- `{action:'create', datasetId, name, options}` → 校验（name、重名、目标目录、配额估计：保留图字节数 + 合成数×平均字节）后启动后台任务（`globalThis.__autotrainOptimize`，每数据集一个 running），返回 `{taskId}`；GET `?taskId` 轮询 `{status, processed, total, error, dataset?, summary?}`。文件全部写完后才建 Dataset 行；失败会删掉 stage/目标目录。
+- options 由 `optimizeOptionsSchema`（zod）校验，越界 → 400。合成图文件名 `<base>__aug<N>` / `__cp<N>`；.bmp/.gif 源的合成图改存 .png（sharp 不能写 bmp）；jpeg q95、png、tiff 否则保持原格式；不做 EXIF 自动旋转（像素空间必须与 COCO 坐标一致）。图像/标注 id 从 1 重编，categories 原样拷贝；val 只减不加（仅 removeKeys 生效）。
+- copy-paste 在 raw buffer 上合成：bbox+contextPad 裁剪、scaleRange 缩放、按 hflipProb 翻转、feather 羽化 alpha、可选亮度匹配（gain 限 [0.7,1.4]）；`destination:'background'` 无背景图时回退到标注最少的图并记 warning。RLE segmentation 会被丢弃并计数 warning。
 
 定位训练目前每个任务只支持一张 GPU；请求多个 GPU 会返回 400。验证/推理继承训练任务的首张 GPU，并通过 `resolvePythonPath` 选择框架对应的 Python 环境。验证命令由服务端生成，客户端 `customCommand` 不作为执行命令。
