@@ -2,17 +2,22 @@
  * Console-log helper checks.
  *
  *   npx tsx scripts/check-console-log.ts
+ *   Set AUTOTRAIN_TEST_PADDLE_PYTHON to a Paddle interpreter to also exercise
+ *   the actual launcher with concurrent CPU-only workers (no training).
  *
- * Covers `src/lib/job-console.ts` (AMP fold, incremental summary, range
+ * Covers `src/lib/job-console.ts` (launch isolation, AMP fold, incremental summary, range
  * readers, search) and `src/lib/chart-decimate.ts` (min/max decimation) —
  * the pieces the console API route is a thin wrapper over.
  */
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { execFile } from "child_process";
+import { promisify } from "util";
 import {
   emptyAmp,
   foldAmpLine,
+  paddleLaunchEnv,
   readAmpSummary,
   readBefore,
   readFrom,
@@ -39,6 +44,65 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "console-check-"));
 const file = path.join(dir, "autotrain-console.log");
 
 async function main() {
+  console.log("[0] concurrent Paddle launch logs and restart isolation");
+  {
+    const workDir = path.join(dir, "shared framework");
+    const consolePath = path.join(dir, "user with spaces", "job", "autotrain-console.log");
+    const first = paddleLaunchEnv("job-a", consolePath, workDir);
+    const second = paddleLaunchEnv("job-b", consolePath, workDir);
+    const resumed = paddleLaunchEnv("job-a", consolePath, workDir);
+    const fallback = paddleLaunchEnv("../legacy/job", null, workDir);
+    const runs = [first, second, resumed, fallback];
+    eq("each job/run has a unique directory", new Set(runs.map(r => r.PADDLE_LOG_DIR)).size, 4);
+    eq("each job/run has a unique launch ID", new Set(runs.map(r => r.PADDLE_JOB_ID)).size, 4);
+    check("logs stay beside the console", first.PADDLE_LOG_DIR.startsWith(path.dirname(consolePath) + path.sep));
+    check("legacy job without output dir stays inside workDir", fallback.PADDLE_LOG_DIR.startsWith(workDir + path.sep));
+    check("all log paths are absolute", runs.every(r => path.isAbsolute(r.PADDLE_LOG_DIR)));
+    check("job IDs are safe segments", runs.every(r => /^[a-zA-Z0-9_-]+$/.test(r.PADDLE_JOB_ID)));
+    fs.mkdirSync(workDir, { recursive: true });
+    for (const run of runs) fs.mkdirSync(run.PADDLE_LOG_DIR, { recursive: true });
+
+    // Optional real Paddle launcher smoke test, with a tiny worker and no model
+    // or training. Otherwise emulate its rank-based filenames using Node.
+    const python = process.env.AUTOTRAIN_TEST_PADDLE_PYTHON;
+    const worker = path.join(workDir, python ? "worker.py" : "worker.cjs");
+    fs.writeFileSync(worker, python ? [
+      "import os, time",
+      "for i in range(10):",
+      "    print(os.environ['PADDLE_JOB_ID'], flush=True)",
+      "    time.sleep(0.05)",
+    ].join("\n") : [
+      "const fs = require('fs'), path = require('path');",
+      "const dir = process.env.PADDLE_LOG_DIR, id = process.env.PADDLE_JOB_ID;",
+      "fs.writeFileSync(path.join(dir, 'backup_env.0.json'), JSON.stringify({PADDLE_JOB_ID: id}));",
+      "let n = 0; const timer = setInterval(() => {",
+      "  fs.appendFileSync(path.join(dir, 'workerlog.0'), id + '\\n');",
+      "  if (++n === 10) clearInterval(timer);",
+      "}, 50);",
+    ].join("\n"));
+    const execute = promisify(execFile);
+    const launch = (run: typeof first) => execute(
+      python || process.execPath,
+      python ? ["-m", "paddle.distributed.launch", "--nproc_per_node", "1", worker] : [worker],
+      {
+        cwd: workDir,
+        env: { ...process.env, CUDA_VISIBLE_DEVICES: "", PYTHONIOENCODING: "utf-8", ...run },
+        timeout: 60000,
+      },
+    );
+    await Promise.all([launch(first), launch(second)]);
+    const previous = fs.readFileSync(path.join(first.PADDLE_LOG_DIR, "workerlog.0"), "utf8");
+    await launch(resumed);
+    eq("restart leaves original worker log intact", fs.readFileSync(path.join(first.PADDLE_LOG_DIR, "workerlog.0"), "utf8"), previous);
+    for (const run of [first, second, resumed]) {
+      const log = fs.readFileSync(path.join(run.PADDLE_LOG_DIR, "workerlog.0"), "utf8").trim().split(/\r?\n/);
+      check(`only own worker output: ${run.PADDLE_JOB_ID}`, log.length === 10 && log.every(line => line === run.PADDLE_JOB_ID));
+      const backup = JSON.parse(fs.readFileSync(path.join(run.PADDLE_LOG_DIR, "backup_env.0.json"), "utf8"));
+      eq("worker environment belongs to the same run", backup.PADDLE_JOB_ID, run.PADDLE_JOB_ID);
+    }
+    check("no shared worker log created", !fs.existsSync(path.join(workDir, "log", "workerlog.0")));
+  }
+
   console.log("[1] foldAmpLine");
   {
     let s = emptyAmp();

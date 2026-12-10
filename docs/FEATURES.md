@@ -127,10 +127,11 @@
 
 ### 3.6 Dataset Analysis（数据集分析）
 
-侧栏「Dataset Analysis」页（管理员也可由 Datasets 详情面板的 **Analyze** 按钮带参跳转），**仅管理员可见和调用接口**，仅支持 COCO 检测数据集，五个页签：
+侧栏「Dataset Analysis」页（管理员也可由 Datasets 详情面板的 **Analyze** 按钮带参跳转），**仅管理员可见和调用接口**，仅支持 COCO 检测数据集，七个页签：
 
 - **Overview**：图片/实例/类别/背景图数、平均每图标注数、不均衡比、归一化熵、Gini 系数；规则化优化建议（不均衡、稀少类、val 缺类、小目标占比、背景图占比、train/val 分布偏移）与数据问题表（缺文件、非法框、越界框、极小框、重复框、空类等，含示例文件名）。
-- **Classes**：每类实例/图片柱图、train vs val 占比对比、含分位数的明细表、类别共现矩阵。
+- **Classes**：每类实例/图片柱图、train vs val 占比对比、含分位数的明细表（类名可点击跳到 Class Detail）、类别共现矩阵。
+- **Class Detail**：单类别下钻分析。顶部选择类别（Classes 页签中点击类名也会跳转过来）。内容：KPI（实例数及排名、图片覆盖、占比、每图实例均值/最大值、solo 图数、边长 p10–p90、相对边长、长宽比、贴边率、S/M/L、train/val 对比）；规则化提示卡（无实例、稀少类、val 缺该类、train/val 占比偏移、小目标占比、贴边过多、该类数据问题计数）；边长/相对边长/长宽比三对比直方图（该类 vs 全体 vs 另一 split 同类，各归一化为百分比）；每图实例数分布与 size bucket 对比；该类 16×16 位置热力图 + X/Y 边缘分布；w×h 对数散点（该类彩色、其他类浅灰垫底）；共现类表与含该类图片的分辨率表；样本画廊（最小/最大实例各至多 4 张 + 至多 8 张等距抽样，缩略图上 SVG 叠加该类框与其他类虚线框，点击看原图）。
 - **Location**：16×16 归一化框中心热力图（可按类筛选）、各类贴边率。
 - **Size**：目标边长 / 相对边长 / 长宽比直方图（均可按类筛选）、small/medium/large 堆叠柱、按类着色的 w×h 对数散点。
 - **Similarity**：近似重复检测。pHash（快）或 CNN 嵌入（慢但认语义重复）二选一 + 阈值滑杆，后台任务带进度轮询；分组为 leader 制（非传递闭包，不会一传到底合成巨组），勾选「Only treat as duplicates when annotations also match」（默认开）时还要求标注一致才判重复 —— AOI 整图相似但缺陷不同的图不会被误删。结果按组展示缩略图（`/api/datasets/image?thumb=192`），跨 train/val 组标红（数据泄漏）。keeper 规则：跨 split 组留 val，否则留标注最多的。每个非 keeper 成员可勾选「remove」（顶部显示已选数）；缓存落在 `{userDatabasePath}/.autotrain-analysis-cache/` 不占配额。

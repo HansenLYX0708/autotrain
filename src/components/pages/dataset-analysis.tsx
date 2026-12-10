@@ -24,7 +24,7 @@ import {
 import { frameworkMeta, isDetection } from '@/lib/frameworks'
 import { getSegColorMap, rgbToCss } from '@/lib/seg-colors'
 import type {
-  SplitAnalysis, SplitComparison, Recommendation, Histogram, ClassStat,
+  SplitAnalysis, SplitComparison, Recommendation, Histogram, ClassStat, ClassDetail, IssueKind,
 } from '@/lib/dataset-analysis'
 import type { GroupedResult, SimilarityGroup, SimilarityMember } from '@/lib/dataset-similarity'
 import type { OptimizeOptions, OptimizePlan } from '@/lib/dataset-optimize'
@@ -70,6 +70,8 @@ export function DatasetAnalysisPage() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [split, setSplit] = useState<'train' | 'val'>('train')
+  const [tab, setTab] = useState('overview')
+  const [focusClassId, setFocusClassId] = useState<number | null>(null)
   // Phase B will consume this selection to write an optimised dataset.
   const [removeKeys, setRemoveKeys] = useState<Set<string>>(new Set())
 
@@ -106,6 +108,16 @@ export function DatasetAnalysisPage() {
 
   const splitData: SplitAnalysis | null = data ? (split === 'val' && data.val ? data.val : data.train) : null
 
+  // Default the focused class to the one with the most instances whenever the
+  // current selection is not a class of the displayed split.
+  useEffect(() => {
+    if (!splitData) return
+    if (focusClassId == null || !splitData.classes.some(c => c.id === focusClassId)) {
+      const top = [...splitData.classes].sort((a, b) => b.instances - a.instances)[0]
+      setFocusClassId(top?.id ?? null)
+    }
+  }, [splitData, focusClassId])
+
   return (
     <div className="p-6 space-y-6">
       <div className="flex items-center justify-between flex-wrap gap-3">
@@ -114,7 +126,7 @@ export function DatasetAnalysisPage() {
             <BarChart3 className="w-6 h-6" /> Dataset Analysis
           </h1>
           <p className="text-sm text-muted-foreground">
-            Distribution, defect location, size and similarity statistics for COCO detection datasets.
+            Distribution, per-class, defect location, size and similarity statistics for COCO detection datasets.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -171,17 +183,23 @@ export function DatasetAnalysisPage() {
               : 'No images marked for removal'}
             {' — pick them in the Similarity tab.'}
           </div>
-          <Tabs defaultValue="overview">
+          <Tabs value={tab} onValueChange={setTab}>
             <TabsList>
               <TabsTrigger value="overview">Overview</TabsTrigger>
               <TabsTrigger value="classes">Classes</TabsTrigger>
+              <TabsTrigger value="class">Class Detail</TabsTrigger>
               <TabsTrigger value="location">Location</TabsTrigger>
               <TabsTrigger value="size">Size</TabsTrigger>
               <TabsTrigger value="similarity">Similarity</TabsTrigger>
               <TabsTrigger value="optimize">Optimize</TabsTrigger>
             </TabsList>
             <TabsContent value="overview"><OverviewTab data={data} split={splitData} /></TabsContent>
-            <TabsContent value="classes"><ClassesTab data={data} split={splitData} /></TabsContent>
+            <TabsContent value="classes">
+              <ClassesTab data={data} split={splitData} onInspect={id => { setFocusClassId(id); setTab('class') }} />
+            </TabsContent>
+            <TabsContent value="class">
+              <ClassDetailTab data={data} split={splitData} splitName={split} classId={focusClassId} onClassChange={setFocusClassId} />
+            </TabsContent>
             <TabsContent value="location"><LocationTab split={splitData} /></TabsContent>
             <TabsContent value="size"><SizeTab split={splitData} /></TabsContent>
             <TabsContent value="similarity">
@@ -306,7 +324,7 @@ function OverviewTab({ data, split }: { data: AnalysisData; split: SplitAnalysis
 
 /* --------------------------- classes tab --------------------------- */
 
-function ClassesTab({ data, split }: { data: AnalysisData; split: SplitAnalysis }) {
+function ClassesTab({ data, split, onInspect }: { data: AnalysisData; split: SplitAnalysis; onInspect?: (classId: number) => void }) {
   const maxCooc = useMemo(() => Math.max(1, ...split.cooccurrence.matrix.flat()), [split])
   const nameOf = useMemo(() => new Map(split.classes.map(c => [c.id, c.name])), [split])
   const shareData = useMemo(() => data.comparison.classes.map(c => ({
@@ -368,7 +386,15 @@ function ClassesTab({ data, split }: { data: AnalysisData; split: SplitAnalysis 
               <tbody>
                 {split.classes.map(c => (
                   <tr key={c.id} className="border-t">
-                    <td className="p-2 font-medium">{c.name}</td>
+                    <td className="p-2 font-medium">
+                      {onInspect ? (
+                        <button
+                          className="text-primary hover:underline underline-offset-2"
+                          title={`Inspect ${c.name}`}
+                          onClick={() => onInspect(c.id)}
+                        >{c.name}</button>
+                      ) : c.name}
+                    </td>
                     <td className="p-2 text-right tabular-nums">{c.instances}</td>
                     <td className="p-2 text-right tabular-nums">{c.images}</td>
                     <td className="p-2 text-right tabular-nums">{fmtPct(c.share)}</td>
@@ -429,13 +455,411 @@ function ClassesTab({ data, split }: { data: AnalysisData; split: SplitAnalysis 
   )
 }
 
+/* -------------------------- class detail tab -------------------------- */
+
+const CLASS_ISSUE_LABELS: Record<string, string> = {
+  missing_file: 'image files containing this class are missing on disk',
+  invalid_bbox: 'annotations have an invalid bounding box',
+  out_of_bounds: 'bounding boxes extend beyond the image bounds',
+  tiny_box: 'bounding boxes are smaller than 4px on one side',
+  duplicate_box: 'near-duplicate annotations (IoU > 0.95, same image)',
+  missing_image_size: 'image entries lack width/height',
+}
+
+function CompareHistCard({ title, description, labels, series }: {
+  title: string; description: string; labels: string[]
+  series: { name: string; counts: number[]; fill: string }[]
+}) {
+  const rows = labels.map((bin, i) => {
+    const row: Record<string, string | number> = { bin }
+    series.forEach((s, j) => { row[`s${j}`] = +(s.counts[i] ?? 0).toFixed(2) })
+    return row
+  })
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">{title}</CardTitle>
+        <CardDescription>{description}</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <ChartContainer config={chartConfig} className="h-[220px] w-full aspect-auto">
+          <BarChart data={rows}>
+            <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
+            <XAxis dataKey="bin" className="text-xs" />
+            <YAxis className="text-xs" unit="%" />
+            <Tooltip />
+            {series.map((s, j) => (
+              <Bar key={s.name} dataKey={`s${j}`} name={s.name} fill={s.fill} radius={[4, 4, 0, 0]} />
+            ))}
+          </BarChart>
+        </ChartContainer>
+        <div className="flex flex-wrap gap-3 mt-2">
+          {series.map(s => (
+            <span key={s.name} className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ backgroundColor: s.fill }} />{s.name}
+            </span>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+function ClassDetailTab({ data, split, splitName, classId, onClassChange }: {
+  data: AnalysisData; split: SplitAnalysis; splitName: 'train' | 'val'
+  classId: number | null; onClassChange: (id: number) => void
+}) {
+  const colors = useMemo(() => classColors(split.classes.length), [split.classes.length])
+  const colorOf = useMemo(() => new Map(split.classes.map((c, i) => [c.id, colors[i]])), [split, colors])
+  const nameOf = useMemo(() => new Map(split.classes.map(c => [c.id, c.name])), [split])
+
+  const cls = split.classes.find(c => c.id === classId) ?? null
+  const detail: ClassDetail | undefined = classId != null ? split.classDetails[classId] : undefined
+  const otherSplit = splitName === 'train' ? data.val : data.train
+  const otherName = splitName === 'train' ? 'val' : 'train'
+  const comp = data.comparison.classes.find(c => c.id === classId)
+
+  const norm = useCallback((counts: number[] | undefined, labels: string[]) => {
+    const arr = counts ?? labels.map(() => 0)
+    const total = arr.reduce((a, b) => a + b, 0)
+    return arr.map(v => (total > 0 ? (v / total) * 100 : 0))
+  }, [])
+
+  if (split.classes.length === 0) {
+    return <div className="mt-4 text-sm text-muted-foreground">This dataset declares no classes.</div>
+  }
+
+  const classColor = cls ? colorOf.get(cls.id) ?? '#2196f3' : '#2196f3'
+
+  const hints: Recommendation[] = []
+  if (cls && detail) {
+    if (cls.instances === 0) {
+      hints.push({ level: 'warning', message: `Class "${cls.name}" has no instances in the ${splitName} split.` })
+    } else if (cls.instances < 50) {
+      hints.push({ level: 'warning', message: `Only ${cls.instances} instances of "${cls.name}" — likely too rare to learn.` })
+    }
+    if (data.val && comp) {
+      if (comp.valInstances === 0) {
+        hints.push({ level: 'warning', message: `"${cls.name}" has zero val instances — its validation mAP is meaningless.` })
+      } else if (comp.trainInstances >= 20 && comp.valInstances >= 20 && comp.trainShare > 0 &&
+        (comp.valShare > 2 * comp.trainShare || comp.trainShare > 2 * comp.valShare)) {
+        hints.push({ level: 'warning', message: `"${cls.name}" differs between train and val by more than 2× (train ${fmtPct(comp.trainShare)} / val ${fmtPct(comp.valShare)}).` })
+      }
+    }
+    const smallShare = cls.instances > 0 ? cls.sizeBuckets.small / cls.instances : 0
+    if (smallShare > 0.4) {
+      hints.push({ level: 'warning', message: `${(smallShare * 100).toFixed(0)}% of "${cls.name}" instances are small objects (<32px side).` })
+    }
+    if (cls.edgeTouchRate > 0.3) {
+      hints.push({ level: 'warning', message: `${fmtPct(cls.edgeTouchRate)} of "${cls.name}" boxes touch the image border — many clipped boxes.` })
+    }
+    for (const [kind, count] of Object.entries(detail.issues)) {
+      if (count) hints.push({ level: 'warning', message: `Data issue: ${count}× ${CLASS_ISSUE_LABELS[kind] ?? kind}.` })
+    }
+  }
+
+  const histSeries = (hist: Histogram) => {
+    const out = [
+      { name: `This class (${splitName})`, counts: norm(classId != null ? hist.byClass[classId] : undefined, hist.labels), fill: '#2196f3' },
+      { name: `All classes (${splitName})`, counts: norm(hist.all, hist.labels), fill: '#9e9e9e' },
+    ]
+    if (otherSplit) {
+      const match = hist === split.sideHistogram ? otherSplit.sideHistogram
+        : hist === split.relativeSideHistogram ? otherSplit.relativeSideHistogram
+        : otherSplit.aspectHistogram
+      out.push({ name: `This class (${otherName})`, counts: norm(classId != null ? match.byClass[classId] : undefined, hist.labels), fill: '#9c27b0' })
+    }
+    return out
+  }
+
+  const heatValues = (classId != null ? split.heatmap.byClass[classId] : undefined) ?? new Array(split.heatmap.grid * split.heatmap.grid).fill(0)
+  const grid = split.heatmap.grid
+  const heatTotal = Math.max(1, heatValues.reduce((a, b) => a + b, 0))
+  const xMarg = new Array(grid).fill(0)
+  const yMarg = new Array(grid).fill(0)
+  heatValues.forEach((v, i) => { xMarg[i % grid] += v; yMarg[Math.floor(i / grid)] += v })
+
+  const coocRows = (() => {
+    if (classId == null || !cls) return []
+    const idx = split.cooccurrence.classIds.indexOf(classId)
+    if (idx < 0) return []
+    return split.cooccurrence.classIds
+      .map((id, c) => ({ id, count: split.cooccurrence.matrix[idx][c] }))
+      .filter(r => r.id !== classId && r.count > 0)
+      .sort((a, b) => b.count - a.count)
+  })()
+
+  const otherScatter = split.scatter.filter(p => p.c !== classId)
+  const sampleGroups: { kind: 'smallest' | 'largest' | 'sample'; title: string }[] = [
+    { kind: 'smallest', title: 'Smallest instances' },
+    { kind: 'largest', title: 'Largest instances' },
+    { kind: 'sample', title: 'Random samples' },
+  ]
+
+  return (
+    <div className="space-y-6 mt-4">
+      <div className="flex items-center gap-3 flex-wrap">
+        <span className="text-sm text-muted-foreground">Class</span>
+        {cls ? (
+          <Select value={String(classId)} onValueChange={v => onClassChange(Number(v))}>
+            <SelectTrigger className="w-[220px]"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {split.classes.map(c => <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        ) : (
+          <span className="text-sm text-muted-foreground">—</span>
+        )}
+        {cls && (
+          <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: classColor }} />
+            {splitName} split
+          </span>
+        )}
+      </div>
+
+      {!cls || !detail ? (
+        <Card><CardContent className="pt-6 text-sm text-muted-foreground">Select a class to inspect.</CardContent></Card>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <Kpi label="Instances" value={String(cls.instances)}
+              sub={`#${[...split.classes].sort((a, b) => b.instances - a.instances).findIndex(c => c.id === cls.id) + 1} of ${split.classes.length}`} />
+            <Kpi label="Images" value={String(cls.images)} sub={`${fmtPct(split.numImages ? cls.images / split.numImages : 0)} coverage`} />
+            <Kpi label="Share" value={fmtPct(cls.share)} sub="of all instances" />
+            <Kpi label="Inst. / image" value={fmtNum(detail.perImageMean)} sub={`max ${detail.perImageMax}`} />
+            <Kpi label="Solo images" value={String(detail.soloImages)} sub={`${fmtPct(cls.images ? detail.soloImages / cls.images : 0)} of class images`} />
+            <Kpi label="Median side" value={`${fmtNum(cls.side.median, 0)} px`} sub={`p10–p90 ${fmtNum(cls.side.p10, 0)}–${fmtNum(cls.side.p90, 0)}`} />
+            <Kpi label="Rel. side median" value={fmtPct(cls.relSideMedian)} sub="√(box/image area)" />
+            <Kpi label="Aspect median" value={fmtNum(cls.aspectMedian, 2)} sub="w / h" />
+            <Kpi label="Edge-touch" value={fmtPct(cls.edgeTouchRate)} sub="boxes at image border" />
+            <Kpi label="S / M / L" value={`${cls.sizeBuckets.small} / ${cls.sizeBuckets.medium} / ${cls.sizeBuckets.large}`} sub="COCO size buckets" />
+            {data.val && comp && (
+              <Kpi label="Train / Val instances" value={`${comp.trainInstances} / ${comp.valInstances}`}
+                sub={`train ${fmtPct(comp.trainShare)} / val ${fmtPct(comp.valShare)} share`} />
+            )}
+          </div>
+
+          {hints.length > 0 && (
+            <Card>
+              <CardHeader><CardTitle className="text-base">Hints for "{cls.name}"</CardTitle></CardHeader>
+              <CardContent className="space-y-2">
+                {hints.map((r, i) => (
+                  <div key={i} className={`flex items-start gap-2 text-sm rounded-md p-2 ${r.level === 'warning' ? 'bg-amber-500/10 text-amber-700 dark:text-amber-400' : 'bg-muted/50 text-muted-foreground'}`}>
+                    {r.level === 'warning' ? <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" /> : <Info className="w-4 h-4 mt-0.5 shrink-0" />}
+                    <span>{r.message}</span>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          )}
+
+          <div className="grid lg:grid-cols-3 gap-6">
+            <CompareHistCard title="Object side" description="% of instances — √(w·h) in px" labels={split.sideHistogram.labels} series={histSeries(split.sideHistogram)} />
+            <CompareHistCard title="Relative side" description="% of instances — √(box/image area)" labels={split.relativeSideHistogram.labels} series={histSeries(split.relativeSideHistogram)} />
+            <CompareHistCard title="Aspect ratio" description="% of instances — w / h" labels={split.aspectHistogram.labels} series={histSeries(split.aspectHistogram)} />
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-6">
+            <Card>
+              <CardHeader><CardTitle className="text-base">Instances per image</CardTitle>
+                <CardDescription>Images containing "{cls.name}" by number of its boxes</CardDescription></CardHeader>
+              <CardContent>
+                <ChartContainer config={chartConfig} className="h-[220px] w-full aspect-auto">
+                  <BarChart data={split.annotationsPerImage.labels.slice(1).map((l, i) => ({ bin: l, count: detail.perImageHistogram[i + 1] ?? 0 }))}>
+                    <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
+                    <XAxis dataKey="bin" className="text-xs" />
+                    <YAxis className="text-xs" allowDecimals={false} />
+                    <Tooltip />
+                    <Bar dataKey="count" fill={classColor} radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ChartContainer>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader><CardTitle className="text-base">Size buckets</CardTitle>
+                <CardDescription>This class vs all classes (% of instances)</CardDescription></CardHeader>
+              <CardContent>
+                <ChartContainer config={chartConfig} className="h-[220px] w-full aspect-auto">
+                  <BarChart data={(['small', 'medium', 'large'] as const).map(b => ({
+                    bucket: b,
+                    cls: cls.instances > 0 ? +(cls.sizeBuckets[b] / cls.instances * 100).toFixed(2) : 0,
+                    all: split.numAnnotations > 0
+                      ? +(split.classes.reduce((a, c) => a + c.sizeBuckets[b], 0) / split.numAnnotations * 100).toFixed(2)
+                      : 0,
+                  }))}>
+                    <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
+                    <XAxis dataKey="bucket" className="text-xs" />
+                    <YAxis className="text-xs" unit="%" />
+                    <Tooltip />
+                    <Bar dataKey="cls" name="This class" fill={classColor} radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="all" name="All classes" fill="#9e9e9e" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ChartContainer>
+              </CardContent>
+            </Card>
+          </div>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">Location</CardTitle>
+              <CardDescription>Bounding-box centres of "{cls.name}" over a {grid}×{grid} grid, with X/Y marginals (% of boxes)</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="flex flex-wrap gap-6 items-start">
+                <Heatmap values={heatValues} grid={grid} />
+                <div className="flex-1 min-w-[260px] space-y-4">
+                  <ChartContainer config={chartConfig} className="h-[140px] w-full aspect-auto">
+                    <BarChart data={xMarg.map((v, i) => ({ x: String(i), pct: +(v / heatTotal * 100).toFixed(2) }))}>
+                      <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
+                      <XAxis dataKey="x" className="text-xs" />
+                      <YAxis className="text-xs" unit="%" />
+                      <Tooltip />
+                      <Bar dataKey="pct" name="X %" fill={classColor} radius={[2, 2, 0, 0]} />
+                    </BarChart>
+                  </ChartContainer>
+                  <ChartContainer config={chartConfig} className="h-[140px] w-full aspect-auto">
+                    <BarChart data={yMarg.map((v, i) => ({ y: String(i), pct: +(v / heatTotal * 100).toFixed(2) }))}>
+                      <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
+                      <XAxis dataKey="y" className="text-xs" />
+                      <YAxis className="text-xs" unit="%" />
+                      <Tooltip />
+                      <Bar dataKey="pct" name="Y %" fill={classColor} radius={[2, 2, 0, 0]} />
+                    </BarChart>
+                  </ChartContainer>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader><CardTitle className="text-base">Box width × height</CardTitle>
+              <CardDescription>"{cls.name}" boxes (colour) over all other classes (grey, log axes)</CardDescription></CardHeader>
+            <CardContent>
+              <ResponsiveContainer width="100%" height={320}>
+                <ScatterChart margin={{ bottom: 8 }}>
+                  <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
+                  <XAxis dataKey="w" type="number" scale="log" domain={['auto', 'auto']} name="width" className="text-xs" label={{ value: 'width px', position: 'insideBottomRight', offset: -4 }} allowDataOverflow />
+                  <YAxis dataKey="h" type="number" scale="log" domain={['auto', 'auto']} name="height" className="text-xs" allowDataOverflow />
+                  <Tooltip cursor={{ strokeDasharray: '3 3' }} formatter={(v: number, name: string) => [fmtNum(v, 0), name]} />
+                  <Scatter data={otherScatter} fill="#9e9e9e" fillOpacity={0.15} isAnimationActive={false} />
+                  <Scatter data={detail.scatter} fill={classColor} fillOpacity={0.7} isAnimationActive={false} />
+                </ScatterChart>
+              </ResponsiveContainer>
+            </CardContent>
+          </Card>
+
+          <div className="grid md:grid-cols-2 gap-6">
+            <Card>
+              <CardHeader><CardTitle className="text-base">Co-occurring classes</CardTitle>
+                <CardDescription>Images containing "{cls.name}" that also contain each class</CardDescription></CardHeader>
+              <CardContent>
+                <div className="rounded-md border overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-muted/50">
+                      <tr><th className="text-left font-medium p-2">Class</th><th className="text-right font-medium p-2">Images together</th><th className="text-right font-medium p-2">% of class images</th></tr>
+                    </thead>
+                    <tbody>
+                      {coocRows.length === 0 && (
+                        <tr><td colSpan={3} className="p-2 text-muted-foreground">No co-occurring classes.</td></tr>
+                      )}
+                      {coocRows.map(r => (
+                        <tr key={r.id} className="border-t">
+                          <td className="p-2 font-medium">{nameOf.get(r.id) ?? r.id}</td>
+                          <td className="p-2 text-right tabular-nums">{r.count}</td>
+                          <td className="p-2 text-right tabular-nums">{fmtPct(cls.images ? r.count / cls.images : 0)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="text-xs text-muted-foreground mt-2">
+                  {detail.soloImages} images contain only "{cls.name}" ({fmtPct(cls.images ? detail.soloImages / cls.images : 0)} of its images).
+                </div>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader><CardTitle className="text-base">Image resolutions</CardTitle>
+                <CardDescription>Resolutions of images containing "{cls.name}"</CardDescription></CardHeader>
+              <CardContent>
+                <div className="rounded-md border max-h-[260px] overflow-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-muted/50 sticky top-0">
+                      <tr><th className="text-left font-medium p-2">Resolution</th><th className="text-right font-medium p-2">Images</th><th className="text-right font-medium p-2">Share</th></tr>
+                    </thead>
+                    <tbody>
+                      {detail.imageSizes.length === 0 && (
+                        <tr><td colSpan={3} className="p-2 text-muted-foreground">No image size information.</td></tr>
+                      )}
+                      {detail.imageSizes.map(s => (
+                        <tr key={`${s.width}x${s.height}`} className="border-t">
+                          <td className="p-2 tabular-nums">{s.width} × {s.height}</td>
+                          <td className="p-2 text-right tabular-nums">{s.count}</td>
+                          <td className="p-2 text-right tabular-nums">{fmtPct(cls.images ? s.count / cls.images : 0)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+
+          {detail.samples.length > 0 && (
+            <Card>
+              <CardHeader><CardTitle className="text-base">Sample images</CardTitle>
+                <CardDescription>"{cls.name}" boxes in colour, other classes dashed grey — click a tile for the full image</CardDescription></CardHeader>
+              <CardContent className="space-y-4">
+                {sampleGroups.map(g => {
+                  const items = detail.samples.filter(s => s.kind === g.kind)
+                  if (items.length === 0) return null
+                  return (
+                    <div key={g.kind}>
+                      <div className="text-xs font-medium text-muted-foreground mb-2">{g.title}</div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        {items.map((s, i) => (
+                          <a key={i} href={`/api/datasets/image?path=${encodeURIComponent(s.path)}`} target="_blank" rel="noreferrer"
+                            className="border rounded-md overflow-hidden block hover:ring-2 hover:ring-primary/50">
+                            <div className="relative bg-muted" style={{ aspectRatio: s.width > 0 && s.height > 0 ? `${s.width}/${s.height}` : '1/1' }}>
+                              {/* thumbnails via the local image API */}
+                              <img src={`/api/datasets/image?path=${encodeURIComponent(s.path)}&thumb=256`} alt={s.fileName} loading="lazy" className="w-full h-full object-contain" />
+                              {s.width > 0 && s.height > 0 && (
+                                <svg viewBox={`0 0 ${s.width} ${s.height}`} className="absolute inset-0 w-full h-full" preserveAspectRatio="xMidYMid meet">
+                                  {s.otherBoxes.map((b, j) => (
+                                    <rect key={`o${j}`} x={b[0]} y={b[1]} width={b[2]} height={b[3]}
+                                      fill="none" stroke="#9e9e9e" strokeWidth={1.5} strokeDasharray="4 3" vectorEffect="non-scaling-stroke" />
+                                  ))}
+                                  {s.boxes.map((b, j) => (
+                                    <rect key={`b${j}`} x={b[0]} y={b[1]} width={b[2]} height={b[3]}
+                                      fill="none" stroke={classColor} strokeWidth={2} vectorEffect="non-scaling-stroke" />
+                                  ))}
+                                </svg>
+                              )}
+                            </div>
+                            <div className="p-1.5 text-[10px] truncate" title={s.fileName}>
+                              {s.fileName} · {s.boxes.length} box{s.boxes.length === 1 ? '' : 'es'}
+                            </div>
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  )
+                })}
+              </CardContent>
+            </Card>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
 /* --------------------------- location tab --------------------------- */
 
 function LocationTab({ split }: { split: SplitAnalysis }) {
   const [cls, setCls] = useState<string>('all')
   const grid = split.heatmap.grid
   const values = cls === 'all' ? split.heatmap.all : split.heatmap.byClass[Number(cls)] ?? new Array(grid * grid).fill(0)
-  const max = Math.max(1, ...values)
   return (
     <div className="space-y-6 mt-4">
       <Card>
@@ -449,18 +873,7 @@ function LocationTab({ split }: { split: SplitAnalysis }) {
           </div>
         </CardHeader>
         <CardContent>
-          <div
-            className="grid w-full max-w-[560px] aspect-square border"
-            style={{ gridTemplateColumns: `repeat(${grid}, 1fr)` }}
-          >
-            {values.map((v, i) => (
-              <div
-                key={i}
-                title={`cell (${i % grid}, ${Math.floor(i / grid)}): ${v} boxes`}
-                style={{ backgroundColor: `rgba(224, 123, 57, ${v === 0 ? 0.02 : 0.06 + 0.85 * (v / max)})` }}
-              />
-            ))}
-          </div>
+          <Heatmap values={values} grid={grid} />
         </CardContent>
       </Card>
 
@@ -483,12 +896,30 @@ function LocationTab({ split }: { split: SplitAnalysis }) {
   )
 }
 
-function ClassPicker({ classes, value, onChange }: { classes: ClassStat[]; value: string; onChange: (v: string) => void }) {
+function Heatmap({ values, grid }: { values: number[]; grid: number }) {
+  const max = Math.max(1, ...values)
+  return (
+    <div
+      className="grid w-full max-w-[560px] aspect-square border"
+      style={{ gridTemplateColumns: `repeat(${grid}, 1fr)` }}
+    >
+      {values.map((v, i) => (
+        <div
+          key={i}
+          title={`cell (${i % grid}, ${Math.floor(i / grid)}): ${v} boxes`}
+          style={{ backgroundColor: `rgba(224, 123, 57, ${v === 0 ? 0.02 : 0.06 + 0.85 * (v / max)})` }}
+        />
+      ))}
+    </div>
+  )
+}
+
+function ClassPicker({ classes, value, onChange, allowAll = true }: { classes: ClassStat[]; value: string; onChange: (v: string) => void; allowAll?: boolean }) {
   return (
     <Select value={value} onValueChange={onChange}>
       <SelectTrigger className="w-[200px]"><SelectValue /></SelectTrigger>
       <SelectContent>
-        <SelectItem value="all">All classes</SelectItem>
+        {allowAll && <SelectItem value="all">All classes</SelectItem>}
         {classes.map(c => <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>)}
       </SelectContent>
     </Select>

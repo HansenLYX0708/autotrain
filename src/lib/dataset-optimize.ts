@@ -700,7 +700,7 @@ export async function executeOptimization(opts: OptimizeExecuteOpts & { sourceDa
       await fsp.writeFile(dst, await fmt.apply(img).toBuffer())
       outTrain.images.push({ id: imgId++, file_name: fileName, width: outW, height: outH })
       for (const a of s.newAnnotations) {
-        outTrain.annotations.push({ id: annId++, image_id: imgId - 1, category_id: a.category_id, bbox: a.bbox, segmentation: a.segmentation, area: a.area })
+        outTrain.annotations.push({ id: annId++, image_id: imgId - 1, category_id: a.category_id, bbox: a.bbox, segmentation: a.segmentation, area: a.area, iscrowd: 0 })
       }
       reportSynth.push({
         file: `data/train/${fileName}`, kind: s.kind, source: srcImage.file_name,

@@ -401,6 +401,14 @@ their names land in `ParsedTrainLog.nonFinite`, persisted inside
 
 ### Unparsed output lives only in `autotrain-console.log`
 
+Paddle's launcher also writes `workerlog.0` and `backup_env.0.json` under its
+log directory; the suffix is the **local rank, not the GPU ID**. Parallel jobs
+must never share the default `<framework repo>/log`. `paddleLaunchEnv` in
+`src/lib/job-console.ts` gives each start/resume a new directory and job ID via
+`PADDLE_LOG_DIR` / `PADDLE_JOB_ID` in the child's environment, including jobs
+whose saved commands predate the fix. Keep this isolation at the spawn boundary.
+The console run header records where that run's launcher files live.
+
 The parsers feed charts and `TrainingLog` rows — anything they don't
 recognise (AMP `Found inf or nan, current scale is …` lines, warnings, all of
 stderr) would otherwise be lost, so `startTrainingProcess` also tees every

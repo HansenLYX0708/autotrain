@@ -673,7 +673,7 @@ Labelme→COCO、Labelme→PaddleSeg、合并 Labelme 到 COCO 三个旧转换�
 
 ### `GET /api/datasets/analysis?datasetId=<id>`
 
-**admin**。对 COCO 检测数据集（`format === 'COCO'` 且 `isDetection(project.framework)`，否则 400「COCO detection datasets only」）做分布分析。返回 `{dataset, train: SplitAnalysis, val: SplitAnalysis|null, comparison, recommendations}`：每类实例/图片/占比、边长与长宽比分位数、COCO size bucket、贴边率、侧长/相对侧长/长宽比直方图（含 per-class 分解）、16×16 位置热力图、w×h 散点（≤2000 点）、类别共现矩阵、数据问题清单（missing_file、invalid_bbox、out_of_bounds、tiny_box、duplicate_box、empty_class 等）以及规则化建议（类别不均衡、稀少类、val 缺失类、小目标占比、背景图比例、train/val 分布偏移）。聚合在服务端完成（`src/lib/dataset-analysis.ts`），19k 图片数据集约 0.6s。
+**admin**。对 COCO 检测数据集（`format === 'COCO'` 且 `isDetection(project.framework)`，否则 400「COCO detection datasets only」）做分布分析。返回 `{dataset, train: SplitAnalysis, val: SplitAnalysis|null, comparison, recommendations}`：每类实例/图片/占比、边长与长宽比分位数、COCO size bucket、贴边率、侧长/相对侧长/长宽比直方图（含 per-class 分解）、16×16 位置热力图、w×h 散点（≤2000 点）、类别共现矩阵、数据问题清单（missing_file、invalid_bbox、out_of_bounds、tiny_box、duplicate_box、empty_class 等）以及规则化建议（类别不均衡、稀少类、val 缺失类、小目标占比、背景图比例、train/val 分布偏移）。每个 SplitAnalysis 还带 `classDetails: Record<categoryId, ClassDetail>`（每个声明类别一项，含零实例类）：`perImageHistogram`/`perImageMean`/`perImageMax`（该类在含其图片中的每图实例分布）、`soloImages`（只含该类的图数）、`scatter`（该类 w×h 点，≤600）、`imageSizes`（含该类图的分辨率 top10）、`issues`（按类归因的 invalid_bbox/tiny_box/out_of_bounds/duplicate_box/missing_image_size/missing_file 计数）、`samples`（smallest/largest 各 ≤4 + stride 抽样 ≤8 张图，含该类别框 `boxes` 与其他类框 `otherBoxes`，各 ≤50，`path` 可直接喂 `/api/datasets/image`）。聚合在服务端完成（`src/lib/dataset-analysis.ts`），19k 图片数据集约 0.6s。
 
 ### `POST /api/datasets/analysis/similarity` 与 `GET /api/datasets/analysis/similarity?datasetId&method&threshold`
 

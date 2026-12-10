@@ -2,6 +2,8 @@ import * as fs from "fs";
 import { promises as fsp } from "fs";
 import * as path from "path";
 import * as readline from "readline";
+import { randomUUID } from "crypto";
+import { toSafeSlug } from "./safe-slug";
 
 /**
  * Per-job console capture (`autotrain-console.log`).
@@ -12,8 +14,7 @@ import * as readline from "readline";
  * next to the job's checkpoints, plus the readers the console API uses to
  * tail/seek/search it without loading the whole file.
  *
- * Everything except the `fs` reads is pure so `scripts/check-console-log.ts`
- * can exercise it directly.
+ * `scripts/check-console-log.ts` exercises the readers and launch isolation.
  */
 
 export const CONSOLE_LOG_NAME = "autotrain-console.log";
@@ -42,6 +43,27 @@ export function jobConsoleLogPath(
 ): string | null {
   const dir = resolveJobDir(outputDir, workDir);
   return dir ? path.join(dir, CONSOLE_LOG_NAME) : null;
+}
+
+/**
+ * Paddle's workerlog.0 and backup_env.0.json are named by local rank, NOT GPU.
+ * Give every launch (including a restart/resume) its own directory and job ID.
+ * The launcher's env overrides also protect commands saved before this fix.
+ * Pass these only in the spawned process's env; never mutate process.env.
+ */
+export function paddleLaunchEnv(
+  jobId: string,
+  consoleLogPath: string | null,
+  workDir: string,
+): { PADDLE_LOG_DIR: string; PADDLE_JOB_ID: string } {
+  const runId = `${toSafeSlug(jobId, "job")}-${randomUUID()}`;
+  const root = consoleLogPath
+    ? path.dirname(consoleLogPath)
+    : path.join(workDir, "log", "autotrain");
+  return {
+    PADDLE_LOG_DIR: path.resolve(root, "paddle-launch", runId),
+    PADDLE_JOB_ID: runId,
+  };
 }
 
 export function runHeader(date: Date): string {

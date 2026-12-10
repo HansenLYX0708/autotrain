@@ -9,7 +9,7 @@ import { buildResumeCommand } from "@/lib/job-commands";
 import { listResumeCheckpoints, resolveJobSaveDir, type ResumeCheckpoint } from "@/lib/job-resume";
 import * as path from "path";
 import { createWriteStream, existsSync, mkdirSync, type WriteStream } from "fs";
-import { jobConsoleLogPath, runFooter, runHeader } from "@/lib/job-console";
+import { jobConsoleLogPath, paddleLaunchEnv, runFooter, runHeader } from "@/lib/job-console";
 import {
   createParserState,
   feed as feedParser,
@@ -728,6 +728,11 @@ function startTrainingProcess(
     env.CUDA_VISIBLE_DEVICES = gpuIds;
   } else {
     delete env.CUDA_VISIBLE_DEVICES;
+    Object.assign(env, paddleLaunchEnv(jobId, consoleLogPath, workDir));
+    // Fail before spawning if isolation cannot be established. Falling back to
+    // Paddle's shared cwd/log would silently mix this run with another job.
+    mkdirSync(env.PADDLE_LOG_DIR!, { recursive: true });
+    console.log(`[Job ${jobId}] Paddle launch logs: ${env.PADDLE_LOG_DIR}`);
   }
   
   // Detect if python path is in a conda environment
@@ -857,6 +862,9 @@ function startTrainingProcess(
         consoleStream = null;
       });
       consoleStream.write(runHeader(new Date()));
+      if (!isTorch(framework)) {
+        consoleStream.write(`[AutoTrain] Paddle launch ${env.PADDLE_JOB_ID}: ${env.PADDLE_LOG_DIR}\n`);
+      }
       if (extraConsoleLine) consoleStream.write(extraConsoleLine);
     } catch (streamErr) {
       console.error(`[Job ${jobId}] could not open console log:`, streamErr);

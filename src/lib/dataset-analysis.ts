@@ -28,12 +28,29 @@ export interface ClassStat {
 export interface Histogram { labels: string[]; all: number[]; byClass: Record<number, number[]> }
 export type IssueKind = 'missing_file' | 'invalid_bbox' | 'out_of_bounds' | 'tiny_box' | 'duplicate_box' | 'unknown_category' | 'empty_class' | 'missing_image_size' | 'orphan_annotation'
 export interface AnalysisIssue { kind: IssueKind; count: number; examples: string[] }
+export interface ClassSampleImage {
+  kind: 'sample' | 'smallest' | 'largest'
+  fileName: string; path: string
+  width: number; height: number            // 0 when unknown
+  boxes: [number, number, number, number][]      // this class's boxes in the image, cap 50
+  otherBoxes: [number, number, number, number][] // other classes' boxes, cap 50
+}
+export interface ClassDetail {
+  perImageHistogram: number[]   // over PER_IMAGE_LABELS, instances of THIS class per image that contains it (bin '0' always 0)
+  perImageMean: number; perImageMax: number
+  soloImages: number            // images containing this class and no other class
+  scatter: { w: number; h: number }[]   // this class only, ≤ CLASS_SCATTER_MAX, deterministic stride sampling
+  imageSizes: { width: number; height: number; count: number }[]  // resolutions of images containing this class, top 10
+  issues: Partial<Record<IssueKind, number>>
+  samples: ClassSampleImage[]
+}
 export interface SplitAnalysis {
   annoPath: string; imageDir: string
   numImages: number; numAnnotations: number; numBackgroundImages: number
   annotationsPerImage: { labels: string[]; counts: number[]; mean: number; max: number }
   imageSizes: { width: number; height: number; count: number }[]
   classes: ClassStat[]
+  classDetails: Record<number, ClassDetail>
   balance: { imbalanceRatio: number | null; normalizedEntropy: number; giniCoefficient: number }
   sideHistogram: Histogram
   relativeSideHistogram: Histogram
@@ -79,6 +96,8 @@ const ASPECT_BINS = {
 }
 const PER_IMAGE_LABELS = ['0', '1', '2', '3', '4', '5–9', '10–19', '20+']
 const SCATTER_MAX = 2000
+const CLASS_SCATTER_MAX = 600
+const SAMPLE_BOX_CAP = 50
 const HEATMAP_GRID = 16
 
 function bucketIndex(value: number, edges: number[]): number {
@@ -153,7 +172,17 @@ export function analyzeCocoSplit(doc: CocoDocEntry, imageDir: string, annoPath =
   const heatAll = new Array(HEATMAP_GRID * HEATMAP_GRID).fill(0)
   const heatClass = new Map<number, number[]>()
   const scatterAll: { w: number; h: number; c: number }[] = []
+  const scatterByClass = new Map<number, { w: number; h: number }[]>()
   const boxesByImage = new Map<number, { cls: number; box: [number, number, number, number] }[]>()
+  const perImageClassCount = new Map<number, Map<number, number>>()
+  const classImageSide = new Map<number, Map<number, { min: number; max: number }>>()
+  const perClassIssues = new Map<number, Partial<Record<IssueKind, number>>>()
+  const bumpClassIssue = (cls: number, kind: IssueKind) => {
+    if (!categoryIds.has(cls)) return
+    const m = perClassIssues.get(cls) ?? {}
+    m[kind] = (m[kind] ?? 0) + 1
+    perClassIssues.set(cls, m)
+  }
 
   const bump = (map: Map<number, number[]>, cls: number, len: number, idx: number) => {
     const arr = map.get(cls) ?? new Array(len).fill(0)
@@ -175,16 +204,19 @@ export function analyzeCocoSplit(doc: CocoDocEntry, imageDir: string, annoPath =
     if (!categoryIds.has(cls)) addIssue('unknown_category', String(cls))
     const raw = Array.isArray(ann.bbox) ? ann.bbox as number[] : []
     const valid = raw.length === 4 && raw.every(v => typeof v === 'number' && Number.isFinite(v)) && raw[2] > 0 && raw[3] > 0
-    if (!valid) { addIssue('invalid_bbox', image.file_name); continue }
+    if (!valid) { addIssue('invalid_bbox', image.file_name); bumpClassIssue(cls, 'invalid_bbox'); continue }
     const [x, y, w, h] = raw as [number, number, number, number]
     const W = image.width ?? 0
     const H = image.height ?? 0
     const sizeKnown = W > 0 && H > 0
-    if (!sizeKnown) addIssue('missing_image_size', image.file_name)
+    if (!sizeKnown) { addIssue('missing_image_size', image.file_name); bumpClassIssue(cls, 'missing_image_size') }
 
     perImageAnnCount.set(image.id, (perImageAnnCount.get(image.id) ?? 0) + 1)
     if (!perImageClasses.has(image.id)) perImageClasses.set(image.id, new Set())
     perImageClasses.get(image.id)!.add(cls)
+    const pic = perImageClassCount.get(image.id) ?? new Map<number, number>()
+    pic.set(cls, (pic.get(cls) ?? 0) + 1)
+    perImageClassCount.set(image.id, pic)
     instancesByClass.set(cls, (instancesByClass.get(cls) ?? 0) + 1)
     if (!imagesByClass.has(cls)) imagesByClass.set(cls, new Set())
     imagesByClass.get(cls)!.add(image.id)
@@ -192,11 +224,15 @@ export function analyzeCocoSplit(doc: CocoDocEntry, imageDir: string, annoPath =
     boxesByImage.get(image.id)!.push({ cls, box: [x, y, w, h] })
     validAnnotations++
 
-    if (w < 4 || h < 4) addIssue('tiny_box', image.file_name)
-    if (sizeKnown && (x < -1 || y < -1 || x + w > W + 1 || y + h > H + 1)) addIssue('out_of_bounds', image.file_name)
+    if (w < 4 || h < 4) { addIssue('tiny_box', image.file_name); bumpClassIssue(cls, 'tiny_box') }
+    if (sizeKnown && (x < -1 || y < -1 || x + w > W + 1 || y + h > H + 1)) { addIssue('out_of_bounds', image.file_name); bumpClassIssue(cls, 'out_of_bounds') }
 
     const side = Math.sqrt(w * h)
     const aspect = w / h
+    const sideTrack = classImageSide.get(cls) ?? new Map<number, { min: number; max: number }>()
+    const prevSide = sideTrack.get(image.id)
+    sideTrack.set(image.id, prevSide ? { min: Math.min(prevSide.min, side), max: Math.max(prevSide.max, side) } : { min: side, max: side })
+    classImageSide.set(cls, sideTrack)
     const arr = (m: Map<number, number[]>, v: number) => { const l = m.get(cls) ?? []; l.push(v); m.set(cls, l) }
     arr(sideByClass, side)
     arr(aspectByClass, aspect)
@@ -211,6 +247,9 @@ export function analyzeCocoSplit(doc: CocoDocEntry, imageDir: string, annoPath =
     bump(aspectHistClass, cls, ASPECT_BINS.labels.length, bucketIndex(aspect, ASPECT_BINS.edges))
     aspectHistAll[bucketIndex(aspect, ASPECT_BINS.edges)]++
     scatterAll.push({ w, h, c: cls })
+    const scs = scatterByClass.get(cls) ?? []
+    scs.push({ w, h })
+    scatterByClass.set(cls, scs)
 
     if (sizeKnown) {
       const rel = Math.sqrt((w * h) / (W * H))
@@ -239,6 +278,7 @@ export function analyzeCocoSplit(doc: CocoDocEntry, imageDir: string, annoPath =
         if (iou(boxes[i].box, boxes[j].box) > 0.95) {
           counted.add(j)
           addIssue('duplicate_box', imageById.get(imageId)?.file_name)
+          bumpClassIssue(boxes[i].cls, 'duplicate_box')
         }
       }
     }
@@ -320,11 +360,93 @@ export function analyzeCocoSplit(doc: CocoDocEntry, imageDir: string, annoPath =
     .sort((a, b) => b.count - a.count)
     .slice(0, 20)
 
+  // Per-class drill-down: one entry for every declared category.
+  const classDetails: Record<number, ClassDetail> = {}
+  for (const c of categories) {
+    const imgSet = imagesByClass.get(c.id)
+    const orderedIds = imgSet ? doc.images.filter(im => imgSet.has(im.id)).map(im => im.id) : []
+
+    const hist = new Array(PER_IMAGE_LABELS.length).fill(0)
+    let instSum = 0; let instMax = 0; let solo = 0
+    for (const id of orderedIds) {
+      const n = perImageClassCount.get(id)?.get(c.id) ?? 0
+      hist[n <= 4 ? n : n < 10 ? 5 : n < 20 ? 6 : 7]++
+      instSum += n; instMax = Math.max(instMax, n)
+      if ((perImageClasses.get(id)?.size ?? 0) === 1) solo++
+    }
+
+    const clsScatterAll = scatterByClass.get(c.id) ?? []
+    const clsStride = Math.max(1, Math.ceil(clsScatterAll.length / CLASS_SCATTER_MAX))
+    const clsScatter = clsScatterAll.filter((_, i) => i % clsStride === 0).slice(0, CLASS_SCATTER_MAX)
+
+    const clsSizeCount = new Map<string, number>()
+    for (const id of orderedIds) {
+      const im = imageById.get(id)!
+      if (im.width && im.height) {
+        const key = `${im.width}x${im.height}`
+        clsSizeCount.set(key, (clsSizeCount.get(key) ?? 0) + 1)
+      }
+    }
+    const clsImageSizes = [...clsSizeCount.entries()]
+      .map(([key, count]) => {
+        const [w, h] = key.split('x').map(Number)
+        return { width: w, height: h, count }
+      })
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10)
+
+    const clsIssues: Partial<Record<IssueKind, number>> = { ...(perClassIssues.get(c.id) ?? {}) }
+    const missingFiles = orderedIds.filter(id => !fileExists.get(id)).length
+    if (missingFiles > 0) clsIssues.missing_file = missingFiles
+
+    // Sample images: smallest/largest instances first, then a deterministic
+    // stride over the class's image list, skipping missing files and anything
+    // already picked.
+    const sideOf = classImageSide.get(c.id) ?? new Map<number, { min: number; max: number }>()
+    const present = orderedIds.filter(id => fileExists.get(id))
+    const picked = new Set<number>()
+    const makeSample = (id: number, kind: ClassSampleImage['kind']): ClassSampleImage => {
+      const im = imageById.get(id)!
+      const all = boxesByImage.get(id) ?? []
+      return {
+        kind, fileName: im.file_name, path: path.join(imageDir, im.file_name),
+        width: im.width ?? 0, height: im.height ?? 0,
+        boxes: all.filter(b => b.cls === c.id).slice(0, SAMPLE_BOX_CAP).map(b => b.box),
+        otherBoxes: all.filter(b => b.cls !== c.id).slice(0, SAMPLE_BOX_CAP).map(b => b.box),
+      }
+    }
+    const samples: ClassSampleImage[] = []
+    for (const id of [...present].sort((a, b) => (sideOf.get(a)?.min ?? 0) - (sideOf.get(b)?.min ?? 0)).slice(0, 4)) {
+      picked.add(id); samples.push(makeSample(id, 'smallest'))
+    }
+    for (const id of present.filter(i => !picked.has(i)).sort((a, b) => (sideOf.get(b)?.max ?? 0) - (sideOf.get(a)?.max ?? 0)).slice(0, 4)) {
+      picked.add(id); samples.push(makeSample(id, 'largest'))
+    }
+    const sampleStride = Math.max(1, Math.ceil(orderedIds.length / 8))
+    let sampled = 0
+    for (let i = 0; i < orderedIds.length && sampled < 8; i += sampleStride) {
+      const id = orderedIds[i]
+      if (picked.has(id) || !fileExists.get(id)) continue
+      picked.add(id); samples.push(makeSample(id, 'sample')); sampled++
+    }
+
+    classDetails[c.id] = {
+      perImageHistogram: hist,
+      perImageMean: orderedIds.length ? instSum / orderedIds.length : 0,
+      perImageMax: instMax,
+      soloImages: solo,
+      scatter: clsScatter,
+      imageSizes: clsImageSizes,
+      issues: clsIssues,
+      samples,
+    }
+  }
+
   return {
     annoPath, imageDir,
     numImages, numAnnotations: validAnnotations, numBackgroundImages: numBackground,
     annotationsPerImage: { labels: PER_IMAGE_LABELS, counts: perImageCounts, mean: numImages ? annSum / numImages : 0, max: annMax },
-    imageSizes, classes,
+    imageSizes, classes, classDetails,
     balance: { imbalanceRatio, normalizedEntropy, giniCoefficient: gini },
     sideHistogram: { labels: SIDE_BINS.labels, all: sideHistAll, byClass: Object.fromEntries(sideHistClass) },
     relativeSideHistogram: { labels: REL_BINS.labels, all: relHistAll, byClass: Object.fromEntries(relHistClass) },

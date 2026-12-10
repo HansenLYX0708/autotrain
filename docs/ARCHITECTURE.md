@@ -265,6 +265,7 @@ python -m paddle.distributed.launch --gpus 0 tools/train.py -c "<cfg>" [--amp] [
 然后 `startTrainingProcess()`：
 
 - 环境变量：`PYTHONUNBUFFERED=1`；`PYTHONIOENCODING=utf-8`（stdout 是管道时 Python 会退回 locale 编码，中文 Windows 上是 GBK，而我们按 UTF-8 解码，结果 `rawLog` 和 `errorMessage` 全是乱码）；torch 框架设 `CUDA_VISIBLE_DEVICES=<gpuIds>`，Paddle 则删掉该变量（物理 ID 通过 `--gpus` 传）。
+- Paddle 每次启动通过子进程环境传入独立的 `PADDLE_LOG_DIR=<outputDir>/paddle-launch/<jobId>-<UUID>` 和 `PADDLE_JOB_ID=<jobId>-<UUID>`；无输出目录的旧任务落在 `<workDir>/log/autotrain/paddle-launch/` 下。启动器用这些环境变量覆盖默认参数，因此已有任务的命令、重启和续训同样隔离，无需修改数据库。目录创建失败则拒绝启动；运行目录记录在控制台日志开头。Paddle 的 `workerlog.0`、`backup_env.0.json` 按本地 rank 命名，不按 GPU 命名，不能让并发任务共享默认 `log/`；仅隔离 `autotrain-console.log` 或 Python 环境是不够的。每次运行使用新 UUID，保留上次运行的启动器日志。已运行的进程需要下次启动才会采用隔离设置。
 - conda：显式配置了 `condaEnv` 就用 `conda run -n <env> --no-capture-output`；否则尝试从解释器路径正则识别 conda 环境，但**只有真的找到 `conda` 可执行文件才启用**，否则退回直接执行解释器。
 - `spawn(fullCommand, [], { cwd: workDir, shell: true, detached: process.platform !== 'win32' })`。POSIX 上 `detached` 让子进程自成进程组，以便整组终止。
 
