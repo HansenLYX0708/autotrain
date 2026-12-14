@@ -2,6 +2,8 @@
 
 Hawkeye+ AutoTrain Platform 的全部文档。项目总览见 [../README.md](../README.md)。
 
+跨系统协作先读 [Hawkeye+ 训练与候选交付](SELF_ITERATION.md)：说明现场反馈、训练、独立验收与 SwiftFlow 的边界。
+
 ## 按角色查阅
 
 ### 我要**使用**这个平台
