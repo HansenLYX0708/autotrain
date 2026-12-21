@@ -54,6 +54,7 @@ interface TrainingJob {
   id: string
   name: string
   status: string
+  errorMessage: string | null
   currentEpoch: number
   totalEpochs: number
   currentLoss: number | null
@@ -983,6 +984,12 @@ export function MonitoringPage() {
             </Select>
           </div>
 
+          {selectedJob?.status === 'failed' && selectedJob.errorMessage && (
+            <div role="alert" className="mt-4 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm">
+              <strong className="text-destructive">Training failed</strong>
+              <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words text-xs">{selectedJob.errorMessage}</pre>
+            </div>
+          )}
           {/* Job Info */}
           {selectedJob && (
             <div className="mt-4 grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">

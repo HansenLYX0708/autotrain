@@ -1,5 +1,11 @@
 # 架构与实现原理
 
+H4.4–6 新增可选拉取式节点进程（Python 3.10+ 标准库、nvidia-smi）。`TRAINING_NODE`、`TRAINING_RELAY`、`TRAINING_KEY`、`TRAINING_GPUS`、`TRAINING_PROJECTS` 配置节点身份、中心 HTTPS 地址、节点密钥和本机 GPU/项目 ID 许可列表；`AUTOTRAIN_USER`、`AUTOTRAIN_PASSWORD` 仅供本机登录。中继按卡预留并单次授权创建、启动和验证，节点执行前查询本机作业和显卡，结果不明时阻断，不依赖浏览器。TorchDet 走 eval，PaddleDetection 走 analysis 并比较评测前后权重摘要，中心只接收元数据和评测证据。以下窗口模式保留用于手工目录。
+
+工程计划在 AgentTest 保存，Autotrain 登录窗口通过固定本机来源和 opener 交换快照。`engineering-link` 根据冻结集摘要反查本账号标注文件，按数据集所有者解析路径；只对已登记的 COCO 分区索引进行成员检查。`engineering-round` 核对输入更新时间、实际合并 YAML 与配置文件、训练和验证目录、作业所有者及评测权重摘要。浏览器按唯一计划名和轮次轮询原有训练、评测任务，不引入第二个训练执行器。关闭浏览器不会在服务端继续派发下一轮，需再次确认。多浏览器之间不共享 Web Locks，不要并发执行同一计划。
+
+AgentTest 现场困难复核集通过 `engineering-review.html` 与本机 7860 的 opener 定向交换消息。浏览器确认后以当前管理员身份同源上传，不共享登录信息。服务端按账号使用已有 `projectsDir` 和 annotation 图片根，来源清单独立保存为 `<id>.source.json`，按冻结摘要生成稳定项目 ID，独占创建图片目录并最后发布项目 JSON。标注格式和训练数据集不变。
+
 本文描述 Hawkeye+ AutoTrain 平台**当前代码的实际行为**。术语、字段名、文件路径均与源码一致。
 
 - 功能操作说明见 [FEATURES.md](FEATURES.md)
@@ -288,6 +294,8 @@ Buffer chunk
 
 ### 6.3.1 控制台日志捕获（autotrain-console.log）
 
+Paddle 的 DataLoader 线程可能在取样时退出，主进程却一直等待队列。启动器按输出流检查本次运行的未捕获线程异常（`Exception in thread`、`dataloader_iter.py` 的 `_thread_loop` 和异常末行），匹配后终止该次进程树，在退出时记录 `failed` 和原始异常。普通增强警告、长时间无日志不触发。任务列表有运行中任务时每 10 秒刷新，监控页显示失败原因。已启动的旧进程不会自动接入检测。
+
 解析器只认特定行——AMP 的 `Found inf or nan, current scale is …`、警告、stderr 和一切其他输出都不会进 `TrainingLog`。因此 `startTrainingProcess` 同时把**每个解码后的 stdout/stderr chunk 按到达顺序逐字节**写进 `<outputDir>/autotrain-console.log`（`src/lib/job-console.ts`，路径解析与 `/api/checkpoints` 的 `saveDir` 相同：绝对 `outputDir` 优先，否则相对框架工作目录）。
 
 - 每次启动追加 `===== AutoTrain run started <ISO> =====` 头，`close` 时写 `… run finished: <status> (exit code N)` 尾，所以同一文件可含多次运行；AMP 汇总只描述**最近一次**运行（遇头即重置）。
@@ -297,7 +305,7 @@ Buffer chunk
 - `PUT {status:"stopped"}`：先把 job id 记入 `stoppingJobs`，**再**杀进程。否则 `close` 处理器会把「用户主动停止」当成「崩溃」——`taskkill` 让子进程非零退出，旧代码无条件写 `failed` + "exit code 1"，于是每次手动停止都显示成崩溃。
 - `killProcessTree(pid)`：Windows 用 `taskkill /PID <pid> /T /F`；POSIX 对**进程组**发 SIGTERM，5 秒后 SIGKILL。只杀启动器是不够的——`paddle.distributed.launch` 会为每张卡 fork worker，它们会活下来并继续占着显存。
 - 若服务重启后再请求停止，平台没有子进程句柄：此时仍会把行标记为 `stopped`，但在 `errorMessage` 里明确说明「本实例没有该进程的句柄，请用 nvidia-smi 确认是否有孤儿进程」。
-- `close` 时先 `flush(parserState)` 排空残留半行与未闭合的 EVAL 块（否则一次运行**最后一次、通常也是最好的一次**评估会丢失），再按 `stoppingJobs` / exit code 决定 `stopped` / `completed` / `failed`。失败时把最后 10 行 stderr 写进 `errorMessage`。成功或正常停止会把 `errorMessage` 清空——否则一个曾失败过的任务会永远挂着旧错误。
+- `close` 时先 `flush(parserState)` 排空残留半行与未闭合的 EVAL 块（否则一次运行**最后一次、通常也是最好的一次**评估会丢失），再按 `stoppingJobs` / exit code 决定 `stopped` / `completed` / `failed`。失败时 `errorMessage` 由 `buildFailureMessage`（`src/lib/job-console.ts`）生成：Paddle 任务优先附 `PADDLE_LOG_DIR/workerlog.0` 的最后 20 行（launcher stderr 本身只是 LAUNCH INFO 噪音），并对 0xC0000005 等原生崩溃码给出「训练进程原生崩溃」的中文说明；其他情况退回最后 10 行 stderr。成功或正常停止会把 `errorMessage` 清空——否则一个曾失败过的任务会永远挂着旧错误。
 
 ---
 

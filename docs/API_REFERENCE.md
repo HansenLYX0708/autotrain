@@ -1,5 +1,32 @@
 # REST 接口参考
 
+## 工程中心回传与实验
+
+- `GET /api/engineering-access`（管理员）返回 `data.policy` 和项目选项 `data.projects`。同源管理员 `PUT` 完整提交 `{enabled,inventory,datasetProjects,catalog,review,training}`；除 `datasetProjects` 外均为布尔值。`datasetProjects` 为 `null` 时跟随节点，数组为允许共享路径的项目 ID（最多 500 个）。策略原子写入 SQLite 数据库文件旁的 `<数据库文件>.engineering-access.json`，迁移备份时一并保留。文件不存在时沿用原有权限，损坏或读取失败时工程请求返回 503。
+- 总开关关闭或对应授权不足返回 403。`inventory` 控制环境；`catalog` 控制目录；`review` 控制 `engineering-link` 和 `annotation/engineering-review`；`training` 和 `catalog` 同时开启才允许 `engineering-round` 以及工程中心命名的 `cycle_<32位小写十六进制>_<1–10>` 任务创建、启动和 `_eval` 评测创建。节点派单前检查 `HEAD /api/engineering-round`（管理员，通过为 204）。这些限制叠加在原有角色检查之上。
+
+- `POST /api/engineering-inventory`（管理员，只读，禁止缓存）：`{"projects":["项目ID"],"gpus":["0"]}`，两项必填。返回 `{success:true,data:{version,platform,nodeVersion,storage,devices,environments,datasets,truncated}}`。`devices` 仅含指定编号的 NVIDIA 设备（显存 MiB），读取失败为空。`environments` 按框架和 GPU 返回 `pythonPath,repo,pythonFound,repoFound`，未配置为 null，仅检查路径，不导入框架。`datasets` 按项目过滤，按 ID 最多 1000 项，`root` 按所有者解析，无法解析为 null。版本来自应用包。无登录 401，非管理员 403，参数错误 400。此接口包含本机路径，与分享目录分离。
+
+- `GET /api/engineering-catalog` 另含 `configs` 及 `jobs[].configId`，不传训练 YAML 正文。
+- `POST /api/engineering-link`（管理员）：`set,projectId,datasetId?`，返回源标注集的原图摘要列表、复核数量、标注摘要；指定同项目数据集则额外核对 COCO 索引与训练/验证图片内容并返回分区摘要。
+- `POST /api/engineering-round`（管理员）：`projectId,model,dataset,config,name,gpu,framework?`。支持 TorchDet（默认）及 PaddleDetection，返回 `new/pending/running/evaluate/evaluating/complete` 或失败状态。待验证时返回服务端解析的配置、权重位置及 `kind`（`eval` 或 `analysis`）；完成时返回精简 `job,evaluation`。查询不启动作业。浏览器或授权节点调用原有 training-jobs 和 validation-jobs 接口。
+
+## AgentTest 待标注导入
+
+`POST /api/annotation/engineering-review`：管理员同源请求，`X-Review-Import: confirm`，表单 `manifest` 为 `agenttest-review-v1`（`source,set,model,drill,name,labels,images`，其中 images 是按顺序排列的 SHA-256），多个 `image` 对应原图。1–128 张，单图 ≤64 MiB、≤1600 万像素，合计 ≤512 MiB。校验图片摘要、格式和类别，返回 `{success:true,data:{id,images,set}}`。同一所有者重复导入返回 409。只创建未标注的定位项目，不启动训练。
+
+## AgentTest 只读目录
+
+检测评测新增 `validations[].frames[{image,sha256,hits:[{category,box,score}]}]`，只包含图片 ID、原文件 SHA-256 及当前评测工作点下的正确检出框。类别为该评测的数组下标，框为 xywh，误报和漏检仍在 `errors`。每次评测最多约 768 KiB，优先有错误的图片；目录中所有评测的帧预算共 2 MiB，按更新时间优先，整帧保留或省略。缺帧与 `hits:[]` 语义不同。没有新增图片读取 API，不传文件名、路径或图片数据。
+
+`autotrain-catalog-v1` 新增可选 `validations[]` 和 `jobs[].files[].bytes`。仅分享账号可见的 ValidationJob，`analysis` 仅管理员可见。白名单提取训练关联、名称、状态、评测类型、时间、样本量、COCO 指标、分割及异常指标、类别指标（最多 512 类，超出标记 truncated）、协议及性能信息；不发送 resultJson 原文、日志、配置路径、图像、完整预测或人工调参报告。比例为 0–1，未测、无效或缺失字段为 null。历史记录无 `resultJson.engineering` 时不反查当前目录猜测历史样本身份。
+
+新版检测证据增加 `annotationSha256`、`errorsTruncated` 和 `errors[{image,category,kind,box,instance,score}]`。`image` 为 COCO 图片 ID，`category` 是当前评测类别数组下标，`kind` 为 fn 或 fp，框为 xywh，漏检保留评测器标注索引，误报保留置信度。每次最多 2,000 个错误；目录错误明细预算 3 MiB，超限任务标记截断，不据此分析完整变化。`null` 表示没有可用明细，空数组只有在未截断且汇总错误为零时代表无错误。
+
+`GET /api/engineering-catalog` 需要登录，以 `buildUserFilter` 过滤项目、数据集、模型、训练和部署登记。返回 `{success:true,data:{schema:"autotrain-catalog-v1",generated,projects,datasets,models,jobs,deployed}}`，禁止缓存。`jobs` 包含进度和框架单位、合并 YAML 的 SHA-256、`indexStatus` 与 `files[{name,sha256}]`，不包含命令、配置正文、绝对路径或权重内容。文件名相对导出目录，不读取部署登记中手工填写的路径。
+
+仅索引所属用户 `jobs/<任务>/export_model` 下常用模型文件（`.onnx/.pdmodel/.pdiparams/.json/.pt/.torchscript/.data/.bin`）；定位任务按实际输出目录名定位且必须直接位于用户 jobs 下。跳过不受支持的格式，不跟随符号链接。每目录树最多 3 层子目录、512 项、64 个文件，每次请求最多读取 8 GiB，优先最近更新任务。缺失、越界、读取不完整或超预算的任务显示 `unavailable`，无可索引文件显示 `empty`。导出目录是当前快照，不是不可变的训练来源证明。
+
 路由文件位于 `src/app/api/**/route.ts`，均运行在 Node runtime（会访问文件系统与子进程）。
 
 ## 通用约定
@@ -329,7 +356,9 @@ body：`projectId`, `datasetId`, `modelId`, `configId`（可选）, `name`, `gpu
 
 **归属**。**这是启动/停止训练的入口。**
 
-可更新字段：`name`, `status`, `errorMessage`, `currentEpoch`, `totalEpochs`, `currentLoss`, `currentLr`, `outputDir`, `weightsPath`, `vdlLogDir`, `startedAt`, `completedAt`，以及行为参数 `resumeFrom`（见下）。
+可更新字段：`name`, `status`, `errorMessage`, `currentEpoch`, `totalEpochs`, `currentLoss`, `currentLr`, `outputDir`, `weightsPath`, `vdlLogDir`, `startedAt`, `completedAt`，以及行为参数 `resumeFrom`（见下）和 `disableValidation`。
+
+`disableValidation`（可选 boolean，仅与 `resumeFrom` 一起使用，否则 400）：true 仅对本次续训移除 `--eval` 或 `--do_eval`，不修改原任务命令或训练参数。省略或 false 时沿用原设置。
 
 > **`command` 被刻意拒绝**：它会被 `spawn(..., { shell: true })` 执行，接受调用方传值等于任意命令执行。
 

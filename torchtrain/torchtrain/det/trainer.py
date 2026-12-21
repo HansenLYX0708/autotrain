@@ -17,7 +17,13 @@ Semantics follow PaddleDetection:
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import os
+import platform
+import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -144,6 +150,18 @@ def _make_loader(dataset, batch_size: int, shuffle: bool, num_workers: int) -> D
     )
 
 
+def _peak_rss_mib() -> Optional[float]:
+    """High-water mark for this validation process only, including model loading."""
+    try:
+        if sys.platform == "win32":
+            import psutil
+            return psutil.Process().memory_info().peak_wset / 1048576
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1048576 if sys.platform == "darwin" else 1024)
+    except (ImportError, OSError, AttributeError):
+        return None
+
+
 @torch.no_grad()
 def evaluate(
     model: torch.nn.Module,
@@ -153,19 +171,43 @@ def evaluate(
     num_workers: int = 0,
     score_threshold: float = 0.0,
     print_detail: bool = True,
+    checkpoint: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run COCO evaluation and print the pycocotools-format summary table."""
     model.eval()
+    frames = {}
+    dataset.review_images = bool(checkpoint)
     loader = _make_loader(dataset, batch_size=1, shuffle=False, num_workers=num_workers)
     detections: List[Dict[str, Any]] = []
+    timings = []
+    inputs = hashlib.sha256()
+    cuda = device.type == "cuda"
+    if checkpoint:
+        inputs.update(json.dumps([data.class_names, dataset.records], sort_keys=True).encode())
+        if cuda:
+            torch.cuda.reset_peak_memory_stats(device)
 
     if print_detail:
         L.log("Eval iter: 0")
     for index, (images, targets) in enumerate(loader, start=1):
+        if checkpoint:
+            for img in images:
+                inputs.update(str(tuple(img.shape)).encode())
+                inputs.update(img.contiguous().numpy().tobytes())
         images = [img.to(device, non_blocking=True) for img in images]
+        if checkpoint:
+            if cuda:
+                torch.cuda.synchronize(device)
+            start = time.perf_counter()
         outputs = model(images)
+        if checkpoint:
+            if cuda:
+                torch.cuda.synchronize(device)
+            timings.append((time.perf_counter()-start)*1000)
         for target, output in zip(targets, outputs):
             image_id = int(target["image_id"].item())
+            if checkpoint and target.get("image_sha256"):
+                frames[image_id] = dict(image=image_id, sha256=target["image_sha256"], hits=[])
             boxes = output["boxes"].detach().to("cpu").numpy()
             scores = output["scores"].detach().to("cpu").numpy()
             labels = output["labels"].detach().to("cpu").numpy()
@@ -182,9 +224,41 @@ def evaluate(
             L.log("Eval iter: {}".format(index))
 
     if print_detail:
-        L.log("Total sample number: {}, average FPS: 0.0".format(len(dataset)))
+        L.log("Total sample number: {}".format(len(dataset)))
 
     result = metricmod.evaluate_detections(data, detections, records=dataset.records)
+    if checkpoint and timings:
+        counter = metricmod.CocoDetectionEvaluator(data.num_classes)
+        counter.add_ground_truth(dataset.records)
+        counter.add_detections(detections)
+        errors = []
+        classes = counter.operating_point(errors=errors, frames=frames)
+        for i, item in enumerate(classes):
+            ap = float(result["per_class_ap50"][i])
+            item.update(name=data.class_names[i], ap50=ap if 0 <= ap <= 1 else None)
+        measured = sorted(timings)
+        device_name = torch.cuda.get_device_name(device) if cuda else platform.processor() or platform.machine()
+        evidence = dict(datasetSha256=inputs.hexdigest(), samples=len(timings), classes=classes,
+                        protocol="torchdet-v1/iou50/score50/max100/"+result["engine"],
+                        benchmark="forward-bs1-cold/{}/{}/{}/{}/{}/{}/{}".format(
+                            device.type, device_name, torch.__version__, torch.get_num_threads(),
+                            platform.system(), torch.version.cuda, num_workers),
+                        latencyMs=sum(timings)/len(timings), p95Ms=measured[math.ceil(.95*len(measured))-1],
+                        gpuMiB=torch.cuda.max_memory_allocated(device)/1048576 if cuda else None, rssMiB=_peak_rss_mib(),
+                        map=float(result["stats"][0]), map50=float(result["stats"][1]), **checkpoint)
+        evidence["errors"] = errors
+        # Keep whole frames only, with error images first; absence never means zero detections.
+        priority = {e["image"] for e in errors}
+        remaining = 768 * 1024
+        evidence["frames"] = []
+        for frame in sorted(frames.values(), key=lambda f: f["image"] not in priority):
+            size = len(json.dumps(frame)) + 1
+            if size <= remaining:
+                remaining -= size
+                evidence["frames"].append(frame)
+        evidence["annotationSha256"] = getattr(data, "annotation_sha256", None)
+        evidence["errorsTruncated"] = sum(c["fn"]+c["fp"] for c in classes) != len(errors)
+        print("AUTOTRAIN_EVIDENCE "+json.dumps(evidence, allow_nan=False, separators=(",", ":")), flush=True)
     if print_detail:
         L.det_coco_stats(result["stats"], anno_type="bbox")
         L.log("mAP(0.50:0.95) = {:.4f} | mAP(0.50) = {:.4f} | evaluator: {}".format(
@@ -389,12 +463,21 @@ def train(cfg: Dict[str, Any], args: Any) -> Dict[str, Any]:
 
 def evaluate_from_weights(cfg: Dict[str, Any], args: Any, weights: str) -> Dict[str, Any]:
     """`tools/val.py` entrypoint for detection."""
+    before = os.stat(weights)
+    digest = hashlib.sha256()
+    with open(weights, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024*1024), b""):
+            digest.update(chunk)
     model, setup, data, dataset, device = load_model_for_inference(cfg, args, weights, need_dataset=True)
+    after = os.stat(weights)
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ValueError("Checkpoint changed while loading")
     del setup
     return evaluate(
         model, dataset, data, device,
         num_workers=int(getattr(args, "num_workers", 0) or 0),
         print_detail=True,
+        checkpoint=dict(modelBytes=before.st_size, modelSha256=digest.hexdigest()),
     )
 
 

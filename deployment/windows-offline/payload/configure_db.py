@@ -24,6 +24,8 @@ mapping = json.dumps({
     "PaddleSeg": root + "\\runtime\\envs\\paddle\\Scripts\\python.exe",
     "TorchDet": root + "\\runtime\\envs\\torch\\Scripts\\python.exe",
     "TorchSeg": root + "\\runtime\\envs\\torch\\Scripts\\python.exe",
+    "TorchOBB": root + "\\runtime\\envs\\torch\\Scripts\\python.exe",
+    "TorchPose": root + "\\runtime\\envs\\torch\\Scripts\\python.exe",
     "TorchAnomaly": root + "\\runtime\\envs\\anomaly\\Scripts\\python.exe",
 })
 conn = sqlite3.connect(args.db)

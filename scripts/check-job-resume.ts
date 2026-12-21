@@ -10,7 +10,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { listResumeCheckpoints } from "../src/lib/job-resume";
-import { buildResumeArgs, buildResumeCommand } from "../src/lib/job-commands";
+import { buildResumeArgs, buildResumeCommand, withoutTrainingValidation } from "../src/lib/job-commands";
 import { supportsResume } from "../src/lib/frameworks";
 
 let failures = 0;
@@ -61,6 +61,16 @@ function main() {
       buildResumeCommand("PaddleDetection", cmd, cps[0].path),
       `${cmd} -r "${path.join(dir, "9")}"`,
     );
+  }
+
+  for (const framework of ["PaddleDetection", "PaddleSeg", "TorchDet", "TorchSeg"]) {
+    const detection = framework === "PaddleDetection";
+    const config = `python tools/train.py ${detection ? "-c" : "--config"} "data --eval test/config.yml"`;
+    const checkpoint = "out --do_eval test/9";
+    const command = buildResumeCommand(framework, `${config} ${detection ? "--eval" : "--do_eval"} --amp`, checkpoint)!;
+    const expected = `${config} --amp ${detection ? "-r" : "--resume_model"} "${checkpoint}"`;
+    eq(`${framework} skip validation`, withoutTrainingValidation(command), expected);
+    eq(`${framework} already disabled`, withoutTrainingValidation(expected), expected);
   }
 
   console.log("[2] PaddleSeg iter_N dirs need model.pdparams + model.pdopt");

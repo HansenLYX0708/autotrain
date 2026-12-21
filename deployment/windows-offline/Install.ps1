@@ -2,6 +2,7 @@ param(
     [string]$InstallRoot = "C:\AutoTrain",
     [int]$Port = 3000,
     [switch]$RequireGpu,
+    [switch]$SkipVcRedist,
     [switch]$NoStart
 )
 $ErrorActionPreference = "Stop"
@@ -40,11 +41,20 @@ foreach ($File in @("Start.ps1", "Stop.ps1", "Test-Installation.ps1", "Start-Aut
     Copy-Item (Join-Path $Payload $File) (Join-Path $InstallRoot $File) -Force
 }
 $Database = Join-Path $InstallRoot "data\autotrain.db"
+foreach ($File in Get-ChildItem (Join-Path $Payload "default-configs") -Recurse -File -Include *.yaml,*.yml) {
+    $Target = Join-Path $InstallRoot ("data\configs\" + $File.FullName.Substring((Join-Path $Payload "default-configs").Length + 1))
+    if (-not (Test-Path $Target)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path $Target) | Out-Null
+        Copy-Item -LiteralPath $File.FullName -Destination $Target
+    }
+}
 if (-not (Test-Path $Database)) { Copy-Item (Join-Path $Payload "database\empty.db") $Database }
+if (-not $SkipVcRedist) {
 $VcRedist = Join-Path $Payload "installers\VC_redist.x64.exe"
 $VcProcess = Start-Process -FilePath $VcRedist -ArgumentList @("/install", "/quiet", "/norestart") -Wait -PassThru
 if ($VcProcess.ExitCode -notin @(0, 1638, 3010)) { throw "Visual C++ Redistributable installation failed with exit code $($VcProcess.ExitCode)." }
 if ($VcProcess.ExitCode -eq 3010) { Write-Host "Windows must be restarted before training." -ForegroundColor Yellow }
+}
 $PythonRoot = Join-Path $InstallRoot "runtime\python"
 $BasePython = Join-Path $PythonRoot "python.exe"
 if (-not (Test-Path $BasePython)) {
@@ -65,6 +75,7 @@ function Invoke-Python([string]$Python, [string[]]$Arguments) {
 }
 $Environments = @("paddle", "torch", "anomaly")
 foreach ($Name in $Environments) {
+    Write-Host "Creating private Python environment: $Name"
     $EnvironmentPython = Join-Path $InstallRoot "runtime\envs\$Name\Scripts\python.exe"
     if (-not (Test-Path $EnvironmentPython)) { Invoke-Python $BasePython @("-m", "venv", (Split-Path (Split-Path $EnvironmentPython))) }
     Invoke-Python $EnvironmentPython @("-m", "pip", "install", "--no-index", "--find-links", $Wheelhouse, "pip==25.1.1", "setuptools==80.9.0", "wheel==0.45.1")
@@ -72,6 +83,7 @@ foreach ($Name in $Environments) {
 $PaddlePython = Join-Path $InstallRoot "runtime\envs\paddle\Scripts\python.exe"
 $TorchPython = Join-Path $InstallRoot "runtime\envs\torch\Scripts\python.exe"
 $AnomalyPython = Join-Path $InstallRoot "runtime\envs\anomaly\Scripts\python.exe"
+Write-Host "Installing training dependencies from offline wheels..."
 Invoke-Python $PaddlePython (@("-m", "pip", "install", "--no-index", "--find-links", $Wheelhouse, [string]$Manifest.paddlePackage, "-r", (Join-Path $InstallRoot "runtime\requirements\requirements-paddle.txt")))
 Invoke-Python $TorchPython (@("-m", "pip", "install", "--no-index", "--find-links", $Wheelhouse) + @($Manifest.torchPackages) + @("-r", (Join-Path $InstallRoot "runtime\requirements\requirements-torch.txt")))
 Invoke-Python $AnomalyPython (@("-m", "pip", "install", "--no-index", "--find-links", $Wheelhouse) + @($Manifest.torchPackages) + @("-r", (Join-Path $InstallRoot "runtime\requirements\requirements-anomaly.txt")))

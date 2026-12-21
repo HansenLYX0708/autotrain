@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
+import { engineeringAccess, isEngineeringJob } from "@/lib/engineering-access";
 import { requireAuth, buildUserFilter } from "@/lib/auth";
 import { logActivity } from "@/lib/activity-log";
 import { getWorkDir, isAnomaly, isClassification, isLocalization, frameworkMeta } from "@/lib/frameworks";
@@ -227,6 +228,10 @@ export async function POST(request: NextRequest) {
     const { userId, role } = auth;
     
     const body = await request.json();
+    if (isEngineeringJob(body.name)) {
+      const access = await engineeringAccess("training");
+      if (access instanceof NextResponse) return access;
+    }
     if (body.doEval !== undefined && typeof body.doEval !== "boolean") {
       return NextResponse.json({ error: "doEval must be a boolean" }, { status: 400 });
     }

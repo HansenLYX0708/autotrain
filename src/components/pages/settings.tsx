@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
+import { EngineeringAccessCard } from '@/components/engineering-access-card'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -350,6 +351,8 @@ export function SettingsPage() {
           Failed to save settings
         </div>
       )}
+
+      <EngineeringAccessCard />
 
       {/* Environment Configuration */}
       <Card>

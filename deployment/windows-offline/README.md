@@ -1,5 +1,7 @@
 # AutoTrain Windows 全框架离线部署
 
+使用成品包请先看 [安装与 Python 环境步骤](INSTALL.zh-CN.md)。制作机可用 `-WheelSource <目录>` 复用完整的离线 wheel 集合，`-SkipBuild` 仅用于已完成本次 `npm run build` 的工作区。Paddle 缓存只复制 `weights` 子目录，不复制数据集。
+
 这套工具生成一个可复制到 Windows 10/11 x64 机器的一键安装包。目标机安装和运行时不需要互联网、Git、Node.js、Bun、npm、系统 Python 或 CUDA Toolkit。
 
 目标机仍需提前安装兼容的 NVIDIA 显卡驱动。GPU wheel 自带大部分 CUDA 用户态运行库，但驱动不能由本项目通用打包。
@@ -13,7 +15,7 @@
 - Python Windows x64 私有便携基础运行时及官方备用安装器
 - 全部 Python wheel 及其传递依赖
 - PaddleDetection、PaddleClas、PaddleSeg 源码
-- TorchDet、TorchSeg、TorchAnomaly 共用的 `torchtrain`
+- TorchDet、TorchSeg、TorchOBB、TorchPose、TorchAnomaly 共用的 `torchtrain`
 - 当前 Prisma schema 生成的空 SQLite 数据库
 - 安装、启动、停止和环境检查脚本
 - 可选的 Paddle、PyTorch、anomalib 预训练模型缓存
@@ -23,7 +25,7 @@
 | 环境 | 框架 |
 |---|---|
 | `runtime/envs/paddle` | PaddleDetection、PaddleClas、PaddleSeg |
-| `runtime/envs/torch` | TorchDet、TorchSeg |
+| `runtime/envs/torch` | TorchDet、TorchSeg、TorchOBB、TorchPose |
 | `runtime/envs/anomaly` | TorchAnomaly / anomalib |
 
 不要把 anomalib 安装进普通 torch 环境。它对 Lightning、jsonargparse 和 torch 有独立约束。

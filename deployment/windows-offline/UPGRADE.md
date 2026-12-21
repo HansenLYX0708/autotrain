@@ -7,6 +7,25 @@ framework environments and model weights are reused from the existing installati
 
 ## Changes included
 
+New in this update package (2026-12-18):
+
+- **Engineering Center access control** (Settings → 工程中心授权, admin only):
+  a master switch plus separate grants for environment inventory, catalog
+  sharing, annotation collaboration and training/evaluation, a per-project
+  allowlist for shared dataset paths, and a confirmed "revoke all". Click the
+  card's own **保存授权** button. The policy is stored next to the database as
+  `data\autotrain.db.engineering-access.json` (back it up with `data`); until
+  it is first saved, existing role checks apply unchanged. Revoking blocks new
+  Engineering Center requests only: running jobs are not stopped.
+- **Environment inventory API** `POST /api/engineering-inventory` (admin):
+  AutoTrain version, NVIDIA GPU model/memory, per-framework Python and
+  repository paths, and registered dataset locations for allowed projects.
+- **Training node worker** shipped as `app\scripts\training_node.py`. It now
+  reports the inventory to the Engineering Center about once a minute,
+  supports `TRAINING_INVENTORY_ONLY=1` (report only, never claims jobs) and
+  checks the training grant before claiming queued work. Python 3.10+ with
+  `requests` is required; it is not started automatically.
+
 New since the 2026-11-24 update package:
 
 - **Upload Tasks page**: server-side pagination (20 per page), a "Clear

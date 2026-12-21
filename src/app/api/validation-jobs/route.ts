@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { engineeringAccess, isEngineeringJob } from '@/lib/engineering-access';
 import { requireAuth, requireAdmin, buildUserFilter } from '@/lib/auth';
 import { defaultInferOutputDir, frameworkMeta, getWorkDir, isAnomaly, isSegmentation, isLocalization, resolvePythonPath } from '@/lib/frameworks';
 import { buildAnalysisCommand, buildEvalCommand, buildInferCommand } from '@/lib/job-commands';
 import { buildAnalysisSnapshot, categoriesMatch, categorySignature, extractPaddleDetEffectiveParams, isAbsolutePath, type CocoGtJson } from '@/lib/det-analysis';
 import { readTopLevel } from '@/lib/yaml-merge';
+import { analysisEvidence } from '@/lib/engineering-validation';
+import { fileHash } from '@/lib/engineering-link';
 import { NUMERIC_TOKEN, parseNumericToken } from '@/lib/log-parsers';
 import { spawn, exec } from 'child_process';
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'fs';
@@ -300,6 +303,10 @@ export async function POST(request: NextRequest) {
     const { userId, role } = auth;
     
     const body = await request.json();
+    if (isEngineeringJob(body.name)) {
+      const access = await engineeringAccess('training');
+      if (access instanceof NextResponse) return access;
+    }
     if (body.type === 'analysis') {
       const admin = await requireAdmin(request);
       if (admin instanceof NextResponse) return admin;
@@ -360,6 +367,7 @@ export async function POST(request: NextRequest) {
     // front so a bad request 400s instead of creating a doomed job. The actual
     // output dir depends on the new job id, so the command is built after
     // db.validationJob.create below.
+    let cycleWeights: string | undefined;
     let analysisCtx: {
       annoAbs: string;
       imageRoot: string;
@@ -420,6 +428,11 @@ export async function POST(request: NextRequest) {
       const saveDirAbs = saveDir
         ? (isAbsolutePath(saveDir) ? saveDir : (workDir ? join(workDir, saveDir) : null))
         : null;
+      if (/^cycle_[a-f0-9]{32}_([1-9]|10)_eval$/.test(body.name)) {
+        if (hasAnno || !body.trainingJobId || !body.weightsPath?.endsWith('.pdparams') ||
+            !effective.nms?.tunable || !existsSync(body.weightsPath)) return bad('Invalid cycle analysis');
+        cycleWeights = await fileHash(body.weightsPath);
+      }
       analysisCtx = { annoAbs, imageRoot, saveDirAbs, override };
     }
 
@@ -496,7 +509,7 @@ export async function POST(request: NextRequest) {
       analysisOpts = { outputEvalDir: outDir, override: analysisCtx.override };
       writeFileSync(
         join(outDir, 'analysis-request.json'),
-        JSON.stringify({ annoPath: analysisCtx.annoAbs, imageRoot: analysisCtx.imageRoot }),
+        JSON.stringify({ annoPath: analysisCtx.annoAbs, imageRoot: analysisCtx.imageRoot, cycleWeights }),
         'utf-8',
       );
       await db.validationJob.update({
@@ -601,6 +614,7 @@ function startValidationProcess(
 
   // Collect output
   let outputCollector: string[] = [];
+  let stdoutTail = '';
 
   // Build environment
   const env: NodeJS.ProcessEnv = {
@@ -617,7 +631,7 @@ function startValidationProcess(
   // argv array (rather than a shell string) is what makes paths with spaces work
   // without quoting, so this mirrors `@/lib/job-commands` rather than reusing it.
   const meta = frameworkMeta(framework);
-  if (meta.family === 'torch') env.CUDA_VISIBLE_DEVICES = gpuId;
+  if (meta.family === 'torch' || type === 'analysis') env.CUDA_VISIBLE_DEVICES = gpuId;
   const defaultOutput = defaultInferOutputDir(framework);
 
   if (meta.cliStyle === 'config-flags') {
@@ -684,6 +698,7 @@ function startValidationProcess(
 
   childProcess.stdout?.on('data', (data: Buffer) => {
     const output = data.toString();
+    stdoutTail = (stdoutTail + output).slice(-2 * 1024 * 1024);
     console.log(`[Validation ${jobId}] ${output}`);
     outputCollector.push(output);
     if (outputCollector.length > 500) {
@@ -848,6 +863,14 @@ function startValidationProcess(
         resultPayload.AR_large_segm = segmMetrics.AR_large;
       }
 
+      const marker = stdoutTail.split(/\r?\n/).findLast(line => line.startsWith('AUTOTRAIN_EVIDENCE '));
+      if (marker && meta.family === 'torch' && meta.taskKind === 'detection' && type === 'eval') {
+        try {
+          resultPayload.engineering = JSON.parse(marker.slice('AUTOTRAIN_EVIDENCE '.length));
+        } catch {
+          logSuffix += '\nIncomplete engineering metrics; comparison unavailable.';
+        }
+      }
       resultJson = JSON.stringify(resultPayload);
     } else if (type === 'infer' && status === 'completed') {
       // Get the validation job to find output path
@@ -910,7 +933,8 @@ function startValidationProcess(
           ? JSON.parse(readFileSync(join(outDir, 'analysis-request.json'), 'utf-8'))
           : {};
         const annoPath = sidecar.annoPath || vJob?.datasetPath || '';
-        const gtJson = JSON.parse(readFileSync(annoPath, 'utf-8')) as CocoGtJson;
+        const annotation = readFileSync(annoPath, 'utf-8');
+        const gtJson = JSON.parse(annotation) as CocoGtJson;
         const bboxPath = join(outDir, 'bbox.json');
         // Missing bbox.json with exit 0 + COCO metric = zero detections.
         const bboxJson = existsSync(bboxPath)
@@ -936,8 +960,14 @@ function startValidationProcess(
 
         const ngIds = new Set(snapshot.gts.filter((g) => g[6] !== 1).map((g) => g[0]));
         resultPath = outDir;
+        const evidence = await analysisEvidence(snapshot, gtJson, annotation).catch(() => null);
+        if (sidecar.cycleWeights && (!evidence || !vJob?.weightsPath ||
+            await fileHash(vJob.weightsPath) !== sidecar.cycleWeights)) {
+          throw new Error('Missing analysis evidence or changed Paddle checkpoint');
+        }
         resultJson = JSON.stringify({
           taskKind: 'det-analysis',
+          engineering: evidence && { ...evidence, modelSha256: sidecar.cycleWeights },
           analysisPath,
           imageCount: snapshot.images.length,
           okImageCount: snapshot.images.length - ngIds.size,

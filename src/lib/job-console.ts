@@ -293,3 +293,103 @@ export async function searchFile(
   }
   return { matches, totalMatches, truncated: totalMatches > cap };
 }
+
+// Paddle's single-process loader can die in fetch() without closing its queue.
+// Match only an uncaught loader-thread traceback, not a transform warning.
+export function paddleLoaderFailure(text: string): string | null {
+  const trace = text.slice(text.lastIndexOf("Exception in thread "));
+  if (!/^Exception in thread [^\n]+:\r?\n/.test(trace)) return null;
+  const frame = /File "[^"\n]*paddle[\\/]io[\\/]dataloader[\\/]dataloader_iter\.py", line \d+, in _thread_loop\r?\n/.exec(trace);
+  if (!frame) return null;
+  const error = /^([\w.]+(?:Error|Exception): [^\r\n]+)\r?$/m.exec(trace.slice(frame.index));
+  if (!error) return null;
+  const op = trace.includes("in random_crop") ? " (RandomCrop)" : "";
+  return `Paddle DataLoader${op} 线程异常退出，训练无法继续：${error[1].slice(0, 500)}`;
+}
+
+/** paddle.distributed.launch writes the worker's log under this name in PADDLE_LOG_DIR. */
+export const WORKER_LOG_NAME = "workerlog.0";
+
+// Windows NTSTATUS codes a Python worker can die with at the C/C++ layer —
+// no traceback, so the launcher exit line is the only evidence. Keys are the
+// unsigned 32-bit form; `code >>> 0` folds the signed form onto the same key.
+const NATIVE_CRASH_CODES: Record<number, string> = {
+  0xc0000005: "0xC0000005 访问冲突 / access violation",
+};
+
+/** Human-readable name for a native (NTSTATUS) crash code, or null. */
+export function describeNativeCrash(code: number | null | undefined): string | null {
+  if (code === null || code === undefined) return null;
+  return NATIVE_CRASH_CODES[code >>> 0] ?? null;
+}
+
+/**
+ * The worker exit code from a paddle.distributed.launch failure line like
+ * `... status failed cmd [...] code 3221225477 log .../workerlog.0`, or null.
+ * The launcher's own exit code is always 4294967295 (-1) and useless; this is
+ * the number that actually says how the worker died.
+ */
+export function workerExitCode(stderr: string): number | null {
+  const re = /status failed cmd[\s\S]*?\bcode (-?\d+) log /g;
+  let match: RegExpExecArray | null;
+  let last: string | null = null;
+  while ((match = re.exec(stderr)) !== null) last = match[1];
+  return last === null ? null : Number(last);
+}
+
+/**
+ * The `errorMessage` stored on a failed TrainingJob. Paddle launch stderr is
+ * launcher noise (LAUNCH INFO dump + an env dict); when the worker log tail is
+ * available it replaces the stderr summary entirely.
+ */
+export function buildFailureMessage(opts: {
+  code: number | null;
+  stderrSummary: string;
+  workerLogPath: string | null;
+  workerLogTail: string | null;
+}): string {
+  const { code, stderrSummary, workerLogPath, workerLogTail } = opts;
+  const workerCode = workerExitCode(stderrSummary);
+  const crash = describeNativeCrash(workerCode) ?? describeNativeCrash(code);
+
+  let header: string;
+  if (crash) {
+    header =
+      `训练进程原生崩溃（${crash}）：进程在 C/C++ 层直接崩溃，没有 Python traceback。` +
+      `这不是配置或数据错误，常见于数据加载/增强线程、GPU 或驱动问题。`;
+  } else {
+    header = `Training failed with exit code ${code}`;
+    if (workerCode !== null && workerCode !== code) {
+      header += ` (worker exit code ${workerCode})`;
+    }
+  }
+
+  if (workerLogTail) {
+    const lineCount = workerLogTail.split("\n").length;
+    return `${header}\n\n${WORKER_LOG_NAME} 最后 ${lineCount} 行 (${workerLogPath}):\n${workerLogTail}`;
+  }
+  if (stderrSummary) return `${header}:\n${stderrSummary}`;
+  return `${header}. Check logs for details.`;
+}
+
+/**
+ * Last `n` non-blank lines of a file (each capped at 500 chars), or null when
+ * the file cannot be read. Used for `workerlog.0`, which may not exist if the
+ * launcher died before spawning a worker.
+ */
+export async function readLastLines(
+  file: string,
+  n = 20,
+  maxBytes = 64 * 1024,
+): Promise<string | null> {
+  let tail: ConsoleRange;
+  try {
+    tail = await readTail(file, maxBytes);
+  } catch {
+    return null;
+  }
+  const lines = tail.text.split(/\r?\n/);
+  while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+  const last = lines.slice(-n).map((l) => (l.length > 500 ? l.slice(0, 500) + "…" : l));
+  return last.length > 0 ? last.join("\n") : null;
+}

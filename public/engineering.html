@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Autotrain / AgentTest</title>
+<style>
+body{max-width:38rem;margin:10vh auto;padding:1.5rem;color:#192942;background:#f5f8fe;font:16px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
+button{font:inherit;color:white;background:#215dda;border:none;padding:.6rem 1rem;border-radius:.5rem;cursor:pointer;margin:4px}
+button:disabled{opacity:.5}strong{color:#15635c}
+</style>
+<h1>Autotrain → AgentTest</h1>
+<p>请先在 <a href="/" target="_blank" rel="noopener">Autotrain</a> 登录。读取当前账号可见的项目、数据集、模型、训练任务、评测指标、部署登记和导出文件摘要。不会发送权重、配置正文或登录信息。</p>
+<p>评测明细含图片编号和摘要、类别、错误与检出框坐标及置信度，不传图片。Sign in first. Includes image IDs and hashes, classes, error and detection boxes and scores. No images, weights, YAML or login data.</p>
+<button id="read">读取目录 / Read catalog</button>
+<p id="status" role="status"></p>
+<button hidden id="send">发送到本机工程中心 / Share locally</button>
+<button hidden id="download">下载 JSON / Download</button>
+<script>
+const target=new URLSearchParams(location.search).get("target");
+const read=document.querySelector("#read"),send=document.querySelector("#send"),download=document.querySelector("#download"),out=document.querySelector("#status");
+let catalog;
+read.onclick=async()=>{
+  read.disabled=true;send.hidden=download.hidden=true;out.textContent="计算摘要 / Indexing…";
+  try{
+    const response=await fetch("/api/engineering-catalog",{cache:"no-store"});
+    if(!response.ok)throw Error();
+    catalog=(await response.json()).data;
+    send.hidden=!window.opener||!["http://localhost:7860","http://127.0.0.1:7860"].includes(target);
+    download.hidden=false;
+    out.textContent=`项目 Projects: ${catalog.projects.length} · 训练 Jobs: ${catalog.jobs.length} · 评测 Validations: ${catalog.validations?.length||0} · ${send.hidden?"JSON":target}`;
+  }catch{out.textContent="请检查登录状态与服务 / Check login and service.";}
+  finally{read.disabled=false;}
+};
+send.onclick=()=>{if(!send.hidden){window.opener.postMessage(catalog,target);send.hidden=true;out.textContent="请返回工程中心确认 / Confirm in AgentTest.";}};
+download.onclick=()=>{
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(catalog)],{type:"application/json"}));
+  a.download="autotrain-catalog.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+};
+</script></html>

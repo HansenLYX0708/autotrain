@@ -1,15 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
+import { engineeringAccess, isEngineeringJob } from "@/lib/engineering-access";
 import { spawn } from "child_process";
 import { exec } from "child_process";
 import { logActivity } from "@/lib/activity-log";
 import { getCurrentUser, notFoundOrDenied, requireOwnedScope } from "@/lib/auth";
 import { frameworkMeta, getWorkDir, isTorch, resolvePythonPath, supportsResume, tracksIterations } from "@/lib/frameworks";
-import { buildResumeCommand } from "@/lib/job-commands";
+import { buildResumeCommand, withoutTrainingValidation } from "@/lib/job-commands";
 import { listResumeCheckpoints, resolveJobSaveDir, type ResumeCheckpoint } from "@/lib/job-resume";
 import * as path from "path";
 import { createWriteStream, existsSync, mkdirSync, type WriteStream } from "fs";
-import { jobConsoleLogPath, paddleLaunchEnv, runFooter, runHeader } from "@/lib/job-console";
+import { buildFailureMessage, jobConsoleLogPath, paddleLaunchEnv, paddleLoaderFailure, readLastLines, runFooter, runHeader, WORKER_LOG_NAME } from "@/lib/job-console";
 import {
   createParserState,
   feed as feedParser,
@@ -261,6 +262,11 @@ export async function PUT(
 
     if (!existingJob) return notFoundOrDenied("Training job");
 
+    if (body.status === "running" && isEngineeringJob(existingJob.name)) {
+      const access = await engineeringAccess("training");
+      if (access instanceof NextResponse) return access;
+    }
+
     // Parse training params for GPU info
     let trainingParams: Record<string, unknown> = {};
     try {
@@ -297,6 +303,13 @@ export async function PUT(
 
     // `resumeFrom` is a checkpoint *name* (never a path — the command runs with
     // `shell: true`). It is only meaningful when starting a failed/stopped job.
+    if (body.disableValidation !== undefined &&
+        (typeof body.disableValidation !== "boolean" || body.resumeFrom === undefined)) {
+      return NextResponse.json(
+        { error: "disableValidation must be a boolean used with resumeFrom" },
+        { status: 400 }
+      );
+    }
     if (body.resumeFrom !== undefined) {
       if (
         typeof body.resumeFrom !== "string" ||
@@ -378,6 +391,9 @@ export async function PUT(
         resumeCommand =
           resumeCheckpoint &&
           buildResumeCommand(jobFramework, existingJob.command, resumeCheckpoint.path);
+        if (resumeCommand && body.disableValidation) {
+          resumeCommand = withoutTrainingValidation(resumeCommand);
+        }
         if (!resumeCheckpoint || !resumeCommand) {
           return NextResponse.json(
             { error: `Checkpoint "${body.resumeFrom}" not found or not resumable` },
@@ -395,7 +411,7 @@ export async function PUT(
           entityId: existingJob.id,
           entityName: existingJob.name,
           details: resumeCheckpoint
-            ? { checkpoint: resumeCheckpoint.name, checkpointPath: resumeCheckpoint.path }
+            ? { checkpoint: resumeCheckpoint.name, checkpointPath: resumeCheckpoint.path, disableValidation: body.disableValidation ?? false }
             : undefined,
         });
       }
@@ -417,7 +433,7 @@ export async function PUT(
       }
 
       console.log(`[Job ${id}] Starting training...`);
-      console.log(`[Job ${id}] Command: ${existingJob.command}`);
+      console.log(`[Job ${id}] Command: ${resumeCommand ?? existingJob.command}`);
       console.log(`[Job ${id}] System config found: ${!!systemConfig}`);
       console.log(`[Job ${id}] Selected GPUs: ${gpuIdsStr}, Primary GPU: ${primaryGpuId}`);
       
@@ -723,6 +739,9 @@ function startTrainingProcess(
     // `TrainingLog.rawLog` and, worse, in `TrainingJob.errorMessage`: the one
     // thing a user reads when a run dies came out as "ѵ����ʼ".
     PYTHONIOENCODING: "utf-8",
+    // On a native crash (e.g. 0xC0000005) print every thread's Python stack to
+    // stderr — for Paddle that lands in workerlog.0, otherwise there is no trace.
+    PYTHONFAULTHANDLER: "1",
   };
   if (isTorch(framework)) {
     env.CUDA_VISIBLE_DEVICES = gpuIds;
@@ -885,12 +904,23 @@ function startTrainingProcess(
   // the last '\n' keeps every line contiguous; the remainder is held until
   // its newline arrives or the process closes.
   const consolePending: Record<"out" | "err", string> = { out: "", err: "" };
+  const loaderTrace = { out: "", err: "" };
+  let loaderFailure: string | null = null;
   const writeConsoleLines = (which: "out" | "err", text: string) => {
     consolePending[which] += text;
     const nl = consolePending[which].lastIndexOf("\n");
     if (nl === -1) return;
-    writeConsole(consolePending[which].slice(0, nl + 1));
+    const lines = consolePending[which].slice(0, nl + 1);
+    writeConsole(lines);
     consolePending[which] = consolePending[which].slice(nl + 1);
+    if (!isTorch(framework) && !loaderFailure && !stoppingJobs.has(jobId)) {
+      loaderTrace[which] = (loaderTrace[which] + lines).slice(-32768);
+      loaderFailure = paddleLoaderFailure(loaderTrace[which]);
+      if (loaderFailure && childProcess.pid && childProcess.exitCode === null && !childProcess.signalCode) {
+        writeConsole(`[AutoTrain] ${loaderFailure}\n`);
+        killProcessTree(childProcess.pid);
+      }
+    }
   };
   const drainConsolePending = () => {
     consolePending.out += stdoutDecoder.end();
@@ -954,7 +984,7 @@ function startTrainingProcess(
     // that intent. Reporting a deliberate stop as a crash (with a stderr dump
     // as the "error") is misleading and used to happen every single time.
     const wasStopped = stoppingJobs.delete(jobId);
-    const status = wasStopped ? "stopped" : code === 0 ? "completed" : "failed";
+    const status = wasStopped ? "stopped" : code === 0 && !loaderFailure ? "completed" : "failed";
     try {
       drainConsolePending();
       writeConsole(runFooter(status, code));
@@ -971,11 +1001,13 @@ function startTrainingProcess(
       // If failed, capture stderr and exit code for error message
       if (status === "failed") {
         const stderrSummary = stderrCollector.slice(-10).join('\n').trim();
-        if (stderrSummary) {
-          updateData.errorMessage = `Training failed with exit code ${code}:\n${stderrSummary}`;
-        } else {
-          updateData.errorMessage = `Training process exited with code ${code}. Check logs for details.`;
-        }
+        // Paddle launches bury the real failure in workerlog.0 under
+        // PADDLE_LOG_DIR; the stderr summary is launcher noise for them.
+        const workerLogPath = env.PADDLE_LOG_DIR ? path.join(env.PADDLE_LOG_DIR, WORKER_LOG_NAME) : null;
+        updateData.errorMessage = loaderFailure ?? buildFailureMessage({
+          code, stderrSummary, workerLogPath,
+          workerLogTail: workerLogPath ? await readLastLines(workerLogPath, 20) : null,
+        });
       } else {
         // A completed (or cleanly stopped) run must not keep a stale failure
         // from an earlier attempt.

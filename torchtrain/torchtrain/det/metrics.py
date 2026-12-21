@@ -131,6 +131,7 @@ class CocoDetectionEvaluator:
 
         num_t, num_g, num_d = len(IOU_THRESHOLDS), len(gt), len(dt)
         gt_matched = np.zeros((num_t, num_g), dtype=np.int64)
+        gt_scores = np.full(num_g, -1.0)
         dt_matched = np.zeros((num_t, num_d), dtype=np.int64)
         dt_ignore = np.zeros((num_t, num_d), dtype=np.int64)
 
@@ -154,6 +155,8 @@ class CocoDetectionEvaluator:
                 dt_ignore[ti, di] = gt_ignore[match]
                 dt_matched[ti, di] = 1
                 gt_matched[ti, match] = 1
+                if ti == 0:
+                    gt_scores[match] = dt_scores[di]
 
         if num_d:
             dt_area = (dt_boxes[:, 2] - dt_boxes[:, 0]) * (dt_boxes[:, 3] - dt_boxes[:, 1])
@@ -165,7 +168,45 @@ class CocoDetectionEvaluator:
             "dt_matched": dt_matched,
             "dt_ignore": dt_ignore,
             "gt_ignore": gt_ignore,
+            "gt_boxes": gt_boxes,
+            "dt_boxes": dt_boxes,
+            "gt_scores": gt_scores,
         }
+
+    def operating_point(self, threshold: float = 0.5, errors: Optional[List[Dict[str, Any]]] = None,
+                        frames: Optional[Dict[int, Dict[str, Any]]] = None) -> List[Dict[str, int]]:
+        """COCO instance counts at IoU 0.50, ignoring crowd matches."""
+        rows = []
+        for clsid in range(self.num_classes):
+            tp = fp = gt = 0
+            for image_id in self.image_ids:
+                row = self._evaluate_image(image_id, clsid, AREA_RANGES[0][1], max(MAX_DETS))
+                if row is None:
+                    continue
+                keep = (row["dt_scores"] >= threshold) & (row["dt_ignore"][0] == 0)
+                hits = int(row["dt_matched"][0][keep].sum())
+                tp += hits
+                fp += int(keep.sum()) - hits
+                gt += int((row["gt_ignore"] == 0).sum())
+                if frames and image_id in frames:
+                    for i in np.flatnonzero(keep & (row["dt_matched"][0] == 1)):
+                        x, y, right, bottom = row["dt_boxes"][i]
+                        frames[image_id]["hits"].append(dict(category=clsid, score=float(row["dt_scores"][i]),
+                            box=[round(float(v), 3) for v in (x, y, right-x, bottom-y)]))
+                if errors is not None and len(errors) < 2000:
+                    missed = (row["gt_ignore"] == 0) & (row["gt_scores"] < threshold)
+                    extra = keep & (row["dt_matched"][0] == 0)
+                    for kind, mask, boxes in (("fn", missed, row["gt_boxes"]), ("fp", extra, row["dt_boxes"])):
+                        for i in np.flatnonzero(mask):
+                            if len(errors) >= 2000:
+                                break
+                            x, y, right, bottom = boxes[i]
+                            errors.append(dict(image=image_id, category=clsid, kind=kind,
+                                               box=[float(v) for v in (x, y, right-x, bottom-y)],
+                                               instance=int(i) if kind == "fn" else None,
+                                               score=float(row["dt_scores"][i]) if kind == "fp" else None))
+            rows.append(dict(tp=tp, fp=fp, fn=gt-tp))
+        return rows
 
     def accumulate(self) -> Tuple[np.ndarray, np.ndarray]:
         """`(precision[T,R,K,A,M], recall[T,K,A,M])`, -1 where undefined."""

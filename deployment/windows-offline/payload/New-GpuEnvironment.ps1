@@ -69,7 +69,7 @@ try {
     $env:CUDA_VISIBLE_DEVICES = $PreviousDevices
 }
 
-$Frameworks = @{ paddle = @("PaddleDetection", "PaddleClas", "PaddleSeg"); torch = @("TorchDet", "TorchSeg"); anomaly = @("TorchAnomaly") }[$SourceEnv]
+$Frameworks = @{ paddle = @("PaddleDetection", "PaddleClas", "PaddleSeg"); torch = @("TorchDet", "TorchSeg", "TorchOBB", "TorchPose"); anomaly = @("TorchAnomaly") }[$SourceEnv]
 $Keys = @($Frameworks | ForEach-Object { "${_}:$GpuId" })
 if ($Register) {
     $Database = Join-Path $InstallRoot "data\autotrain.db"

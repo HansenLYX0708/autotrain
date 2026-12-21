@@ -3,6 +3,8 @@ param(
     [string]$ConfigPath,
     [string]$OutputDirectory = ".\dist",
     [switch]$SkipNpmInstall,
+    [switch]$SkipBuild,
+    [string]$WheelSource,
     [switch]$CreateArchive,
     [switch]$Force
 )
@@ -34,7 +36,7 @@ function Invoke-External([string]$Executable, [object[]]$Arguments, [string]$Wor
 function Copy-Tree([string]$Source, [string]$Destination, [bool]$ExcludeArtifacts = $false) {
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
     $Arguments = @($Source, $Destination, "/E", "/R:2", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/NP", "/XD", ".git", "__pycache__")
-    if ($ExcludeArtifacts) { $Arguments += @(".next", "node_modules", "output", "log", "logs") }
+    if ($ExcludeArtifacts) { $Arguments += @(".next", "node_modules", "output", "log", "logs", ".idea", ".venv", "build", "dist", "runs", "PaDet", "~", "/XF", "*.db", ".env*", "*.pyc", "bbox.json") }
     & robocopy.exe @Arguments | Out-Null
     if ($LASTEXITCODE -gt 7) { throw "Copy failed ($LASTEXITCODE): $Source" }
 }
@@ -69,12 +71,32 @@ $Payload = Join-Path $BundleRoot "payload"
 foreach ($Directory in @("app", "frameworks", "runtime\node", "runtime\python-base", "installers", "wheels", "requirements", "database")) {
     New-Item -ItemType Directory -Force -Path (Join-Path $Payload $Directory) | Out-Null
 }
-if (-not $SkipNpmInstall) { Invoke-External "npm.cmd" @("ci") $AppSource }
-Invoke-External "npm.cmd" @("run", "db:generate") $AppSource
-Invoke-External "npm.cmd" @("run", "build") $AppSource
+if (-not $SkipBuild) {
+    if (-not $SkipNpmInstall) { Invoke-External "npm.cmd" @("ci") $AppSource }
+    Invoke-External "npm.cmd" @("run", "db:generate") $AppSource
+    Invoke-External "npm.cmd" @("run", "build") $AppSource
+}
 Assert-File (Join-Path $AppSource ".next\standalone\server.js") "Next.js standalone server"
-Copy-Tree (Join-Path $AppSource ".next\standalone") (Join-Path $Payload "app")
-foreach ($Name in $FrameworkSources.Keys) { Copy-Tree $FrameworkSources[$Name] (Join-Path $Payload "frameworks\$Name") $true }
+# Next's dynamic file tracing also captures local databases, .env and datasets.
+foreach ($Entry in @(".next", "node_modules", "public")) {
+    Copy-Tree (Join-Path $AppSource ".next\standalone\$Entry") (Join-Path $Payload "app\$Entry")
+}
+foreach ($Entry in @("server.js", "package.json")) {
+    Copy-Item (Join-Path $AppSource ".next\standalone\$Entry") (Join-Path $Payload "app")
+}
+New-Item -ItemType Directory -Path (Join-Path $Payload "app\tools") | Out-Null
+foreach ($Helper in @("paddledet_annotate.py", "checkpoint_analysis.py")) {
+    Copy-Item (Join-Path $AppSource "tools\$Helper") (Join-Path $Payload "app\tools")
+}
+Invoke-External "npx.cmd" @("tsx", "scripts/export-default-configs.ts", "--output", (Join-Path $Payload "default-configs")) $AppSource
+foreach ($Name in $FrameworkSources.Keys) {
+    $Module = @{ PaddleDetection = "ppdet"; PaddleClas = "ppcls"; PaddleSeg = "paddleseg" }[$Name]
+    foreach ($Entry in @($Module, "tools", "configs", "deploy")) {
+        $Source = Join-Path $FrameworkSources[$Name] $Entry
+        if (Test-Path $Source) { Copy-Tree $Source (Join-Path $Payload "frameworks\$Name\$Entry") $true }
+    }
+    Copy-Item (Join-Path $FrameworkSources[$Name] "LICENSE") (Join-Path $Payload "frameworks\$Name")
+}
 Copy-Tree (Join-Path $AppSource "torchtrain") (Join-Path $Payload "frameworks\torchtrain") $true
 $NodeTemp = Join-Path $env:TEMP ("autotrain-node-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $NodeTemp | Out-Null
@@ -101,6 +123,9 @@ foreach ($File in @("Start.ps1", "Stop.ps1", "Test-Installation.ps1", "Start-Aut
 Copy-Item (Join-Path $ScriptRoot "Install.ps1") $BundleRoot
 Copy-Item (Join-Path $ScriptRoot "Install-AutoTrain.cmd") $BundleRoot
 $Wheelhouse = Join-Path $Payload "wheels"
+if ($WheelSource) {
+    Copy-Item (Join-Path $WheelSource "*.whl") $Wheelhouse
+} else {
 $PythonIndex = [string]$Config.pythonIndexUrl
 Invoke-External $BuilderPython @("-m", "pip", "wheel", "--wheel-dir", $Wheelhouse, "--index-url", $PythonIndex, "pip==25.1.1", "setuptools==80.9.0", "wheel==0.45.1")
 Invoke-External $BuilderPython @("-m", "pip", "wheel", "--wheel-dir", $Wheelhouse, "--index-url", $PythonIndex, "-r", (Join-Path $ScriptRoot "requirements-paddle.txt"))
@@ -110,6 +135,7 @@ $TorchArguments = @("-m", "pip", "wheel", "--wheel-dir", $Wheelhouse, "--index-u
 Invoke-External $BuilderPython $TorchArguments
 $AnomalyArguments = @("-m", "pip", "wheel", "--wheel-dir", $Wheelhouse, "--index-url", [string]$Config.torchIndexUrl, "--extra-index-url", $PythonIndex) + @($Config.torchPackages) + @("-r", (Join-Path $ScriptRoot "requirements-anomaly.txt"))
 Invoke-External $BuilderPython $AnomalyArguments
+}
 $EmptyDatabase = Join-Path $Payload "database\empty.db"
 $PreviousDatabaseUrl = $env:DATABASE_URL
 try {
@@ -124,7 +150,11 @@ if ($Config.PSObject.Properties.Name -contains "cacheSources") {
         if ($Value) {
             $CacheSource = Resolve-ConfiguredPath $Value
             Assert-Directory $CacheSource "$Name cache"
-            Copy-Tree $CacheSource (Join-Path $Payload "cache\$Name")
+            if ($Name -eq "paddle") {
+                Copy-Tree (Join-Path $CacheSource "weights") (Join-Path $Payload "cache\paddle\weights")
+            } else {
+                Copy-Tree $CacheSource (Join-Path $Payload "cache\$Name")
+            }
         }
     }
 }
@@ -141,6 +171,7 @@ $Manifest = [ordered]@{
 }
 [IO.File]::WriteAllText((Join-Path $BundleRoot "manifest.json"), ($Manifest | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
 Copy-Item (Join-Path $ScriptRoot "README.md") (Join-Path $BundleRoot "DEPLOYMENT.md")
+Copy-Item (Join-Path $ScriptRoot "INSTALL.zh-CN.md") $BundleRoot
 $ChecksumLines = Get-ChildItem $BundleRoot -File -Recurse | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object FullName | ForEach-Object {
     $RelativePath = $_.FullName.Substring($BundleRoot.Length + 1).Replace("\", "/")
     "{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower(), $RelativePath

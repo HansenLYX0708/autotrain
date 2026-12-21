@@ -15,15 +15,20 @@ import * as path from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import {
+  buildFailureMessage,
+  describeNativeCrash,
   emptyAmp,
   foldAmpLine,
   paddleLaunchEnv,
+  paddleLoaderFailure,
   readAmpSummary,
   readBefore,
   readFrom,
+  readLastLines,
   readTail,
   runHeader,
   searchFile,
+  workerExitCode,
 } from "../src/lib/job-console";
 import { decimateMinMax, chartXAxis } from "../src/lib/chart-decimate";
 
@@ -44,6 +49,17 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "console-check-"));
 const file = path.join(dir, "autotrain-console.log");
 
 async function main() {
+  const trace = [
+    "Exception in thread Thread-5:",
+    "Traceback (most recent call last):",
+    '  File "D:\\env\\paddle\\io\\dataloader\\dataloader_iter.py", line 235, in _thread_loop',
+    '  File "operators.py", line 1657, in random_crop',
+    "TypeError: invalid argument",
+  ].join("\r\n");
+  check("fatal Paddle fetch traceback", paddleLoaderFailure(trace)?.includes("RandomCrop") === true);
+  eq("unrelated thread", paddleLoaderFailure(trace.replace("_thread_loop", "other")), null);
+  eq("caught transform error", paddleLoaderFailure(trace.slice(trace.indexOf("Traceback"))), null);
+  eq("incomplete traceback", paddleLoaderFailure(trace.split("TypeError")[0]), null);
   console.log("[0] concurrent Paddle launch logs and restart isolation");
   {
     const workDir = path.join(dir, "shared framework");
@@ -274,6 +290,62 @@ async function main() {
     ];
     const noTotalAxis = chartXAxis(noTotal);
     check("missing totalIter -> point", noTotalAxis.unit === "point" && noTotalAxis.x(noTotal[2], 2) === 2);
+  }
+
+  console.log("[6] failure-message helpers");
+  {
+    check("unsigned 0xC0000005 named", describeNativeCrash(3221225477)?.includes("0xC0000005") === true);
+    check("signed 0xC0000005 named", describeNativeCrash(-1073741819)?.includes("0xC0000005") === true);
+    eq("ordinary code not a crash", describeNativeCrash(1), null);
+    eq("zero not a crash", describeNativeCrash(0), null);
+    eq("null not a crash", describeNativeCrash(null), null);
+
+    const launcherStderr = [
+      "LAUNCH INFO 2026-08-01 10:00:00,000 Pod failed",
+      "Container rank 0 status failed cmd ['D:\\\\pythonEnvs\\\\PaDet\\\\Scripts\\\\python.exe', '-u', 'tools/train.py'] code 3221225477 log H:\\\\out\\\\paddle-launch\\\\run1\\\\workerlog.0 \r\nenv {'A': 'B'}",
+    ].join("\n");
+    eq("worker code parsed from launcher line", workerExitCode(launcherStderr), 3221225477);
+    eq("no launcher line -> null", workerExitCode("random text"), null);
+
+    const withTail = buildFailureMessage({
+      code: 4294967295,
+      stderrSummary: launcherStderr,
+      workerLogPath: "X\\workerlog.0",
+      workerLogTail: "line a\nline b",
+    });
+    check("crash header", withTail.startsWith("训练进程原生崩溃"));
+    check("crash names the code", withTail.includes("0xC0000005"));
+    check("worker log tail labelled", withTail.includes("workerlog.0 最后 2 行"));
+    check("worker log tail included", withTail.includes("line b"));
+    check("launcher noise dropped", !withTail.includes("LAUNCH INFO") && !withTail.includes("env {"));
+
+    const torch = buildFailureMessage({
+      code: 1,
+      stderrSummary: "Traceback...\nValueError: x",
+      workerLogPath: null,
+      workerLogTail: null,
+    });
+    check("torch keeps old format", torch.startsWith("Training failed with exit code 1:"));
+    check("torch keeps stderr", torch.includes("ValueError: x"));
+
+    const directCrash = buildFailureMessage({
+      code: 3221225477,
+      stderrSummary: "",
+      workerLogPath: null,
+      workerLogTail: null,
+    });
+    check("direct native crash detected", directCrash.startsWith("训练进程原生崩溃"));
+
+    const many = path.join(dir, "many-lines.log");
+    const lines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
+    lines[15] = "x".repeat(2000);
+    fs.writeFileSync(many, lines.join("\n") + "\n\n\n");
+    const tail20 = await readLastLines(many, 20);
+    eq("last 20 lines kept", tail20?.split("\n").length, 20);
+    check("starts at line 11", tail20?.startsWith("line 11") === true, tail20?.slice(0, 20));
+    check("ends at line 30", tail20?.endsWith("line 30") === true);
+    check("long line truncated", tail20?.split("\n").every((l) => l.length <= 501) === true);
+    eq("missing file -> null", await readLastLines(path.join(dir, "nope.log")), null);
   }
 
   fs.rmSync(dir, { recursive: true, force: true });

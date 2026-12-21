@@ -19,6 +19,7 @@ consistently with the rest of the platform.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,8 +39,11 @@ class CocoData:
     def __init__(self, anno_path: str, image_dir: str) -> None:
         if not os.path.isfile(anno_path):
             raise FileNotFoundError("COCO annotation file not found: {}".format(anno_path))
-        with open(anno_path, "r", encoding="utf-8") as handle:
-            raw = json.load(handle)
+        with open(anno_path, "rb") as handle:
+            source = handle.read()
+        self.annotation_sha256 = hashlib.sha256(source).hexdigest()
+        raw = json.loads(source)
+        del source
 
         self.anno_path = anno_path
         self.image_dir = image_dir
@@ -168,7 +172,16 @@ class CocoDetectionDataset(TorchDataset):
     def __getitem__(self, index: int):
         record = self.records[index]
         path = self.data.image_path(record)
+        fingerprint = None
+        if getattr(self, "review_images", False):
+            stat = os.stat(path)
+            with open(path, "rb") as stream:
+                fingerprint = hashlib.sha256(stream.read()).hexdigest()
         im = read_image(path)
+        if fingerprint:
+            after = os.stat(path)
+            if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise ValueError("Validation image changed while loading")
 
         annos = record["annotations"]
         target: Dict[str, Any] = {
@@ -204,6 +217,8 @@ class CocoDetectionDataset(TorchDataset):
             "orig_size": torch.tensor([int(record["height"] or height), int(record["width"] or width)]),
             "path": path,
         }
+        if fingerprint:
+            torch_target["image_sha256"] = fingerprint
         return tensor, torch_target
 
 

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Autotrain · 接收待标注样本</title>
+<style>
+body{max-width:38rem;margin:7vh auto;padding:1.5rem;color:#192942;background:#f5f8fe;font:16px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
+button,textarea{font:inherit;padding:.6rem;border-radius:.5rem}
+textarea{display:block;box-sizing:border-box;width:100%;border:1px solid #91a6ba;margin:.6rem 0 1rem}
+button{background:#215dda;color:white;border:0;cursor:pointer}button:disabled{opacity:.5}
+strong{color:#15635c;overflow-wrap:anywhere}small{display:block;overflow-wrap:anywhere}
+</style>
+<h1>接收待标注样本</h1>
+<p>请先以管理员身份登录 <a href="/" target="_blank" rel="noopener">Autotrain</a>。确认后创建独立标注项目，不覆盖已有标注，不划入训练或验证集。</p>
+<strong id="summary">等待工程中心 / Waiting for AgentTest…</strong>
+<small id="digest"></small>
+<p>请确认图片允许保存到当前账号。仅创建空标注，不使用原检测结果作为真值。</p>
+<label>检测类别，每行一个 / Detection labels, one per line<textarea rows="4" id="labels"></textarea></label>
+<button id="accept" disabled>确认导入 / Import for annotation</button>
+<p role="status" id="status"></p>
+<script>
+const target=new URLSearchParams(location.search).get("target");
+const el=id=>document.getElementById(id),accept=el("accept");
+let pending;
+if(window.opener&&["http://localhost:7860","http://127.0.0.1:7860"].includes(target)){
+  window.addEventListener("message",event=>{
+    if(pending||event.origin!==target||event.source!==window.opener||event.data?.source!=="agenttest-review-v1")return;
+    pending=event.data;
+    el("summary").textContent=`${pending.drill?"仿真 / Drill · ":""}${pending.name} · ${pending.images.length} 张`;
+    el("digest").textContent="SHA-256 · "+pending.set;
+    accept.disabled=false;
+  });
+  window.opener.postMessage({source:"autotrain-review-ready"},target);
+}
+accept.onclick=async()=>{
+  const labels=el("labels").value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+  if(!labels.length||labels.length!==new Set(labels).size){el("status").textContent="请填写不重复的类别。";return}
+  accept.disabled=true;
+  el("status").textContent="正在核验图片并导入…";
+  try{
+    const {files,...record}=pending,form=new FormData();
+    form.append("manifest",JSON.stringify({...record,labels}));
+    for(const image of files)form.append("image",image);
+    const response=await fetch("/api/annotation/engineering-review",{method:"POST",headers:{"x-review-import":"confirm"},body:form});
+    const result=await response.json();
+    if(!response.ok)throw Error(result.error);
+    el("status").textContent=`已创建 ${result.data.images} 张未复核图片。请在 Annotation 打开项目 ${result.data.id}`;
+    window.opener?.postMessage({source:"autotrain-review-received",...result.data},target);
+  }catch(e){el("status").textContent=e.message;accept.disabled=false}
+};
+</script></html>

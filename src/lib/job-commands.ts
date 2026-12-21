@@ -77,6 +77,13 @@ export function buildTrainCommand(options: TrainCommandOptions): string {
   return parts.join(" ");
 }
 
+/** Resumable trainers opt into validation. Leave quoted paths intact. */
+export function withoutTrainingValidation(command: string): string {
+  return command.replace(/"[^"]*"|\s+--(?:do_)?eval(?=\s|$)/g, token =>
+    token.startsWith('"') ? token : "",
+  );
+}
+
 export interface EvalCommandOptions {
   framework: string | null | undefined;
   configPath: string;

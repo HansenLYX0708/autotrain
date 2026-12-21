@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { buildTrainCommand } from '@/lib/job-commands'
+import { buildTrainCommand, withoutTrainingValidation } from '@/lib/job-commands'
 import { isAnomaly, isTorch, supportsResume, tracksIterations } from '@/lib/frameworks'
 import { copyText } from '@/lib/browser-safe'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -189,6 +189,10 @@ export function JobsPage() {
   const [resumeJob, setResumeJob] = useState<TrainingJob | null>(null)
   const [resumeInfo, setResumeInfo] = useState<ResumeInfo | null>(null)
   const [resumeCheckpoint, setResumeCheckpoint] = useState('')
+  const [disableValidation, setDisableValidation] = useState(false)
+  const resumeCommand = resumeInfo?.checkpoints.find(cp => cp.name === resumeCheckpoint)?.command
+  const noEvalCommand = resumeCommand && withoutTrainingValidation(resumeCommand)
+  const alreadyDisabled = !!resumeCommand && noEvalCommand === resumeCommand
   const [resumeLoading, setResumeLoading] = useState(false)
 
   // Fetch GPU usage info from running jobs
@@ -247,9 +251,17 @@ export function JobsPage() {
     fetchJobs()
   }, [filterData, page])
 
-  const fetchJobs = async () => {
+  useEffect(() => {
+    if (!jobs.some(job => job.status === 'running')) return
+    const timer = setInterval(() => {
+      if (!document.hidden) void fetchJobs(true)
+    }, 10000)
+    return () => clearInterval(timer)
+  }, [jobs, filterData, page])
+
+  const fetchJobs = async (silent = false) => {
     try {
-      setLoading(true)
+      if (!silent) setLoading(true)
       const params = new URLSearchParams()
 
       params.append('page', String(page))
@@ -282,7 +294,7 @@ export function JobsPage() {
     } catch (error) {
       console.error('Failed to fetch jobs:', error)
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }
 
@@ -595,6 +607,7 @@ export function JobsPage() {
     setResumeJob(job)
     setResumeInfo(null)
     setResumeCheckpoint('')
+    setDisableValidation(false)
     setResumeLoading(true)
     try {
       const response = await fetch(`/api/training-jobs/${job.id}/resume`)
@@ -620,7 +633,7 @@ export function JobsPage() {
   const handleResume = async () => {
     if (!resumeJob || !resumeCheckpoint) return
     setResumeJob(null)
-    await handleUpdateJobStatus(resumeJob.id, 'running', { resumeFrom: resumeCheckpoint })
+    await handleUpdateJobStatus(resumeJob.id, 'running', { resumeFrom: resumeCheckpoint, disableValidation })
   }
 
   const handleUpdateJobStatus = async (jobId: string, status: string, extra?: Record<string, unknown>) => {
@@ -1482,9 +1495,24 @@ export function JobsPage() {
                     </SelectContent>
                   </Select>
                 </div>
-                {resumeInfo.checkpoints.find(cp => cp.name === resumeCheckpoint)?.command && (
+                <div className="flex items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <Label htmlFor="disableResumeValidation">Disable validation</Label>
+                    <p className="text-xs text-muted-foreground">
+                      {alreadyDisabled ? 'Validation is already disabled for this job.'
+                        : 'Skip validation for this run only. No new validation metrics will be recorded.'}
+                    </p>
+                  </div>
+                  <Switch
+                    id="disableResumeValidation"
+                    checked={alreadyDisabled || disableValidation}
+                    disabled={alreadyDisabled}
+                    onCheckedChange={setDisableValidation}
+                  />
+                </div>
+                {resumeCommand && (
                   <pre className="p-3 rounded-lg bg-muted/50 text-xs overflow-auto max-h-[150px] font-mono whitespace-pre-wrap break-all">
-                    {resumeInfo.checkpoints.find(cp => cp.name === resumeCheckpoint)?.command}
+                    {disableValidation ? noEvalCommand : resumeCommand}
                   </pre>
                 )}
                 <p className="text-xs text-muted-foreground">
